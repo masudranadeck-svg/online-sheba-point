@@ -1,9 +1,13 @@
 @import "tailwindcss";
 
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
+/* Tailwind v4: layer-er baire thaka reset Tailwind-er padding/margin class (px-6, py-2...) bondho kore dey.
+   Tai "@layer base" er bhitore rakha hoyeche, jate Navbar/Footer-er padding thikmoto kaj kore. */
+@layer base {
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
 }
 
 body {

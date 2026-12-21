@@ -69,12 +69,12 @@ const faqs = [
 ];
 
 const css = `
-.osp{--o-neon:#2de2a0;--o-text:#f1f5f9;--o-mute:#9aa7b8;--o-line:#26303a;--o-card:rgba(18,22,30,.78);font-family:inherit;line-height:1.65;overflow-x:hidden;color:var(--o-text)}
+.osp{--o-neon:#2de2a0;--o-text:#f1f5f9;--o-mute:#9aa7b8;--o-line:#26303a;--o-card:rgba(18,22,30,.78);font-family:inherit;line-height:1.65;overflow-x:hidden;color:var(--o-text);margin-top:-80px}
 .osp *{box-sizing:border-box}
 .osp-wrap{max-width:1160px;margin:0 auto;padding:0 20px;position:relative}
 
 /* hero */
-.osp-hero{position:relative;min-height:88vh;display:flex;align-items:center;padding:96px 0 64px;background:radial-gradient(ellipse at 78% 45%,#0f3a33 0%,#0a0b14 62%);color:#fff;overflow:hidden}
+.osp-hero{position:relative;min-height:88vh;display:flex;align-items:center;padding:176px 0 64px;background:radial-gradient(ellipse at 78% 45%,#0f3a33 0%,#0a0b14 62%);color:#fff;overflow:hidden}
 .osp-copy{position:relative;z-index:2;width:100%}
 .osp-text{max-width:560px}
 .osp-hero h1{font-size:clamp(2rem,4.2vw,3.2rem);line-height:1.3;margin:0 0 18px;color:#fff;animation:ospRise .9s ease both}
@@ -148,7 +148,7 @@ const css = `
   .osp-stats .osp-wrap{grid-template-columns:repeat(2,1fr)}
   .osp-steps{grid-template-columns:1fr}
   .osp-sec{padding:56px 0}
-  .osp-hero{min-height:auto;padding:88px 0 48px}
+  .osp-hero{min-height:auto;padding:150px 0 48px}
   .osp-neonshape{display:none}
 }
 `;
