@@ -7,7 +7,7 @@ export default function OnlineTools() {
   const [search, setSearch] = useState('');
 
   const tools = [
-    { name: 'ID Card Crop to PDF', link: '/online-tools/id-card-crop', icon: 'fa-solid fa-id-card' },
+    { name: 'ID Card Crop to PDF', link: '/online-tools/id-card-print', icon: 'fa-solid fa-id-card' },
     { name: 'Passport Photo Maker', link: '/online-tools/passport-photo-maker', icon: 'fa-solid fa-camera' },
     { name: 'Stamp Photo Maker', link: '/online-tools/stamp-photo-maker', icon: 'fa-solid fa-stamp' },
     { name: 'NID Front-Back Joiner', link: '/online-tools/nid-joiner', icon: 'fa-solid fa-file-lines' },
@@ -53,9 +53,21 @@ export default function OnlineTools() {
   };
 
   return (
-    <div style={{ background: 'var(--bg)', color: 'var(--fg)', fontFamily: "'Manrope',sans-serif", overflowX: 'hidden', minHeight: '100vh' }}>
+    <div
+      style={{
+        background: 'var(--bg)',
+        color: 'var(--fg)',
+        fontFamily: "'Manrope',sans-serif",
+        overflowX: 'hidden',
+        minHeight: '100vh',
+        /* ei page-e accent rong neon sobuj */
+        '--accent': '#2de2a0',
+        '--accent-glow': 'rgba(45,226,160,.5)',
+        '--accent-soft': 'rgba(45,226,160,.15)',
+      }}
+    >
       <div className="max-w-[1480px] mx-auto px-6 lg:px-10 pt-24 pb-16">
-        
+
         <div className="mb-8">
           <div className="section-eyebrow mb-4">02 / Utilities</div>
           <h1 className="font-display font-bold text-5xl lg:text-7xl leading-none">Free Tools.</h1>
@@ -69,7 +81,7 @@ export default function OnlineTools() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search tools... (e.g. pdf, image, scanner)"
-            className="w-full bg-[var(--bg-card)] border border-[var(--border-bright)] rounded-lg py-3.5 pl-11 pr-10 text-sm text-[var(--fg)] placeholder-[var(--fg-muted)] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_15px_rgba(255,91,20,0.2)] transition-all duration-300"
+            className="w-full bg-[var(--bg-card)] border border-[var(--border-bright)] rounded-lg py-3.5 pl-11 pr-10 text-sm text-[var(--fg)] placeholder-[var(--fg-muted)] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_15px_rgba(45,226,160,0.3)] transition-all duration-300"
           />
           {search && (
             <button
@@ -84,27 +96,27 @@ export default function OnlineTools() {
 
         {search && (
           <p className="text-xs text-[var(--fg-muted)] mb-4 font-mono">
-            {filteredTools.length} tool{filteredTools.length !== 1 ? 's' : ''} found for "{search}"
+            {filteredTools.length} tool{filteredTools.length !== 1 ? 's' : ''} found for &quot;{search}&quot;
           </p>
         )}
 
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
-          {filteredTools.map((tool, i) => (
-            <div 
-              key={i} 
-              onClick={() => handleClick(tool)} 
-              className="relative bg-[var(--bg-card)] border border-transparent rounded-lg p-6 flex flex-col items-center text-center transition-all duration-300 hover:bg-[var(--bg-elev)] hover:border-[var(--accent)] hover:shadow-[0_0_25px_rgba(255,91,20,0.4),inset_0_0_15px_rgba(255,91,20,0.1)] group cursor-pointer"
+          {filteredTools.map((tool) => (
+            <div
+              key={tool.link}
+              onClick={() => handleClick(tool)}
+              className="relative bg-[var(--bg-card)] border border-transparent rounded-lg p-6 flex flex-col items-center text-center transition-all duration-300 hover:bg-[var(--bg-elev)] hover:border-[var(--accent)] hover:shadow-[0_0_0_1px_rgba(45,226,160,0.9),0_0_26px_rgba(45,226,160,0.5),inset_0_0_18px_rgba(45,226,160,0.12)] hover:-translate-y-1 group cursor-pointer"
             >
               <div className="corner-tl"></div><div className="corner-tr"></div><div className="corner-bl"></div><div className="corner-br"></div>
-              
+
               <div className="w-14 h-14 rounded-xl flex items-center justify-center text-2xl mb-4 transition-all duration-300 group-hover:scale-110 group-hover:shadow-[0_0_15px_var(--accent-glow)]"
                 style={{ background: 'var(--bg)', border: '1px solid var(--border-bright)', color: 'var(--accent)' }}
               >
                 <i className={tool.icon}></i>
               </div>
-              
+
               <h3 className="font-display font-bold text-sm tracking-tight mb-1 text-[var(--fg)]">{tool.name}</h3>
-              <p className="text-[11px] text-[var(--fg-muted)] leading-relaxed">EXPLORE →</p>
+              <p className="text-[11px] text-[var(--fg-muted)] leading-relaxed group-hover:text-[var(--accent)] transition-colors">EXPLORE →</p>
             </div>
           ))}
         </div>
@@ -113,7 +125,7 @@ export default function OnlineTools() {
           <div className="text-center py-20">
             <i className="fa-solid fa-magnifying-glass text-4xl text-[var(--fg-muted)] mb-4"></i>
             <p className="text-[var(--fg-muted)] text-lg font-display font-bold">No tools found.</p>
-            <p className="text-[var(--fg-dim)] text-sm mt-2">Try different keywords like "pdf", "image", "scanner"</p>
+            <p className="text-[var(--fg-dim)] text-sm mt-2">Try different keywords like &quot;pdf&quot;, &quot;image&quot;, &quot;scanner&quot;</p>
           </div>
         )}
       </div>
