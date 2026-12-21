@@ -84,8 +84,8 @@ export default function Footer() {
           <a href="tel:01610205062" className={`${linkStyle} flex items-center gap-2`}>
             <i className="fas fa-phone-alt" style={{ color: 'var(--neon)' }}></i> 01610205062
           </a>
-          <a href="mailto:masudranadeck@gmail.com" className={`${linkStyle} flex items-center gap-2 break-all`}>
-            <i className="fas fa-envelope" style={{ color: 'var(--neon)' }}></i> masudranadeck@gmail.com
+          <a href="mailto:ospsinfo@proton.me" className={`${linkStyle} flex items-center gap-2 break-all`}>
+            <i className="fas fa-envelope" style={{ color: 'var(--neon)' }}></i> ospsinfo@proton.me
           </a>
           <a href="https://wa.me/8801610205062" target="_blank" rel="noopener noreferrer" className="btn-primary !text-[11px] mt-2">
             <i className="fab fa-whatsapp"></i> WHATSAPP
