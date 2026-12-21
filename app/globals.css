@@ -41,6 +41,8 @@ body {
   --accent-glow: rgba(255,91,20,.45);
   --lime: #d4ff3a;
   --warm: #e8b04b;
+  --neon: #2de2a0;
+  --neon-rgb: 45,226,160;
 }
 
 .font-display { font-family:'Syne',sans-serif; letter-spacing:-.025em; }
@@ -142,4 +144,43 @@ body {
   background: rgba(20,20,22,0.7); border: 1px solid #3a3a42;
   border-radius: 10px; padding: 10px 14px; font-size: 11px;
   animation: float-y 6s ease-in-out infinite;
+}
+
+/* ===============================================
+   NEON GLOW (hover korle block-er charpashe sobuj glow)
+   Ei class gulo-te auto kaj korbe: .d-card, .osp-card, .osp-tool, .neon
+   Notun jekono block-e glow chaile className e "neon" jog korun.
+   =============================================== */
+
+.neon { position: relative; transition: border-color .25s, box-shadow .25s, transform .25s; }
+
+.d-card:hover,
+.osp .osp-card:hover,
+.osp .osp-tool:hover,
+.neon:hover {
+  border-color: var(--neon) !important;
+  box-shadow:
+    0 0 0 1px var(--neon),
+    0 0 20px rgba(var(--neon-rgb), .5),
+    0 0 44px rgba(var(--neon-rgb), .18),
+    inset 0 0 18px rgba(var(--neon-rgb), .10) !important;
+}
+.neon:hover { transform: translateY(-4px); }
+
+/* Ghurano neon rekha (chobi-r moto). Jekhane chaibe className e "neon-spin" dien. */
+@property --neon-angle { syntax: '<angle>'; initial-value: 0deg; inherits: false; }
+.neon-spin { position: relative; }
+.neon-spin::before {
+  content: ''; position: absolute; inset: -2px; border-radius: inherit; padding: 2px;
+  background: conic-gradient(from var(--neon-angle), transparent 0 70%, var(--neon) 85%, transparent 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude;
+  opacity: 0; transition: opacity .3s; pointer-events: none;
+}
+.neon-spin:hover::before { opacity: 1; animation: neonSpin 2.4s linear infinite; }
+@keyframes neonSpin { to { --neon-angle: 360deg; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .neon:hover { transform: none; }
+  .neon-spin:hover::before { animation: none; }
 }
