@@ -122,6 +122,18 @@ function cropOut(side) {
   return o;
 }
 
+// target maap-er aspect-e center theke fit kore (chobi chepte jay na)
+function fitCover(c, aspect) {
+  const ca = c.width / c.height;
+  let sx = 0, sy = 0, sw = c.width, sh = c.height;
+  if (ca > aspect) { sw = Math.round(c.height * aspect); sx = Math.round((c.width - sw) / 2); }
+  else if (ca < aspect) { sh = Math.round(c.width / aspect); sy = Math.round((c.height - sh) / 2); }
+  const o = document.createElement('canvas');
+  o.width = sw; o.height = sh;
+  o.getContext('2d').drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
+  return o;
+}
+
 /* ---------- one side (front/back) ---------- */
 function SideBox({ title, side, setSide }) {
   const cv = useRef(null);
@@ -197,6 +209,7 @@ export default function IdCardPrint() {
   const [back, setBack] = useState(null);
   const [pcs, setPcs] = useState(2);
   const [width, setWidth] = useState(85.6);
+  const [height, setHeight] = useState(54);
   const [cut, setCut] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -204,18 +217,27 @@ export default function IdCardPrint() {
   const layout = useMemo(() => {
     const ref = front || back;
     if (!ref) return null;
-    const c0 = (ref.r - ref.l) * ref.src.width;
-    const c1 = (ref.b - ref.t) * ref.src.height;
-    const aspect = c1 > c0 ? c0 / c1 : c1 / c0;
-    const W = Math.min(95, Math.max(40, Number(width) || 85.6));
-    const H = W * aspect;
+    const W = Math.min(190, Math.max(20, Number(width) || 85.6));
+    const H = Math.min(280, Math.max(20, Number(height) || 54));
     const gap = 6, margin = 10;
+    let cols = Math.max(1, Math.floor((210 - 2 * margin + gap) / (W + gap)));
+    if (front && back && cols > 1 && cols % 2) cols -= 1;
     const rows = Math.max(1, Math.floor((297 - 2 * margin + gap) / (H + gap)));
     const n = Math.max(1, Math.min(100, Math.floor(Number(pcs) || 1)));
     const items = front && back ? n * 2 : n;
-    const perPage = rows * 2;
-    return { W, H, gap, margin, rows, n, items, pages: Math.ceil(items / perPage), perPage };
-  }, [front, back, pcs, width]);
+    const perPage = rows * cols;
+    return { W, H, gap, margin, rows, cols, n, items, pages: Math.ceil(items / perPage), perPage };
+  }, [front, back, pcs, width, height]);
+
+  const autoSize = () => {
+    const ref = front || back;
+    if (!ref) return;
+    const c0 = (ref.r - ref.l) * ref.src.width;
+    const c1 = (ref.b - ref.t) * ref.src.height;
+    const aspect = c1 > c0 ? c0 / c1 : c1 / c0;
+    const W = Number(width) || 85.6;
+    setHeight(Math.round(W * aspect * 10) / 10);
+  };
 
   async function build() {
     if (!layout) return null;
@@ -223,15 +245,15 @@ export default function IdCardPrint() {
     try {
       const { jsPDF } = await import('jspdf');
       const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-      const imgs = [front, back].filter(Boolean).map((s) => cropOut(s).toDataURL('image/jpeg', 0.95));
+      const imgs = [front, back].filter(Boolean).map((s) => fitCover(cropOut(s), layout.W / layout.H).toDataURL('image/jpeg', 0.95));
       const list = [];
       for (let i = 0; i < layout.n; i++) imgs.forEach((im) => list.push(im));
-      const { W, H, gap, margin, rows, perPage } = layout;
-      const x0 = (210 - (2 * W + gap)) / 2;
+      const { W, H, gap, margin, cols, perPage } = layout;
+      const x0 = (210 - (cols * W + (cols - 1) * gap)) / 2;
       list.forEach((im, i) => {
         if (i > 0 && i % perPage === 0) doc.addPage();
         const k = i % perPage;
-        const col = k % 2, row = Math.floor(k / 2);
+        const col = k % cols, row = Math.floor(k / cols);
         const x = x0 + col * (W + gap), y = margin + row * (H + gap);
         doc.addImage(im, 'JPEG', x, y, W, H);
         if (cut) { doc.setDrawColor(170); doc.setLineWidth(0.15); doc.rect(x, y, W, H); }
@@ -268,8 +290,13 @@ export default function IdCardPrint() {
           </label>
           <label className="idp-f">
             <span>কার্ডের প্রস্থ (mm)</span>
-            <input type="number" min="40" max="95" step="0.1" value={width} onChange={(e) => setWidth(e.target.value)} />
+            <input type="number" min="20" max="190" step="0.1" value={width} onChange={(e) => setWidth(e.target.value)} />
           </label>
+          <label className="idp-f">
+            <span>কার্ডের দৈর্ঘ্য (mm)</span>
+            <input type="number" min="20" max="280" step="0.1" value={height} onChange={(e) => setHeight(e.target.value)} />
+          </label>
+          <button type="button" className="idp-mini" onClick={autoSize}>অটো মাপ (ক্রপ অনুযায়ী)</button>
           <label className="idp-chk">
             <input type="checkbox" checked={cut} onChange={(e) => setCut(e.target.checked)} />
             <span>কাটার জন্য হালকা বর্ডার</span>
@@ -278,7 +305,7 @@ export default function IdCardPrint() {
 
         {layout && (
           <p className="idp-info">
-            কার্ডের মাপ প্রায় {layout.W.toFixed(1)} × {layout.H.toFixed(1)} mm। এক পাতায় {layout.perPage}টি কার্ড বসবে, মোট {layout.items}টি কার্ড, {layout.pages} পাতা।
+            কার্ডের মাপ {layout.W.toFixed(1)} × {layout.H.toFixed(1)} mm (প্রস্থ × দৈর্ঘ্য)। এক পাতায় {layout.perPage}টি কার্ড বসবে, মোট {layout.items}টি কার্ড, {layout.pages} পাতা।
           </p>
         )}
         {err && <p className="idp-err">{err}</p>}
