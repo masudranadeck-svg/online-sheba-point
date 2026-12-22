@@ -1,484 +1,338 @@
 'use client';
-import { useState, useRef } from 'react';
-import jsPDF from 'jspdf';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 
-export default function IdCardCropToPDF() {
-  const [frontImage, setFrontImage] = useState(null);
-  const [backImage, setBackImage] = useState(null);
-  const [croppedFront, setCroppedFront] = useState(null);
-  const [croppedBack, setCroppedBack] = useState(null);
-  
-  const [isEnhanced, setIsEnhanced] = useState(false);
-  const [finalFront, setFinalFront] = useState(null);
-  const [finalBack, setFinalBack] = useState(null);
-  const [isProcessing, setIsProcessing] = useState(false);
+const MAXSIDE = 2400;
+const FALLBACK = { t: 0.03, b: 0.97, l: 0.03, r: 0.97 };
 
-  // Live Preview State
-  const [livePreview, setLivePreview] = useState({ front: null, back: null });
-
-  const [cardType, setCardType] = useState('id-landscape');
-  
-  const cardSizes = {
-    'id-landscape': { w: 85.6, h: 54 },
-    'id-portrait': { w: 54, h: 85.6 },
-    'nid-landscape': { w: 85.6, h: 53.98 },
-    'nid-portrait': { w: 53.98, h: 85.6 },
-    'student-landscape': { w: 85.6, h: 54 },
-    'student-portrait': { w: 54, h: 85.6 },
-    'business-landscape': { w: 85, h: 55 },
-    'business-portrait': { w: 55, h: 85 }
-  };
-
-  const frontImgRef = useRef(null);
-  const backImgRef = useRef(null);
-
-  const [frontPts, setFrontPts] = useState(null);
-  const [backPts, setBackPts] = useState(null);
-  const [draggingIndex, setDraggingIndex] = useState(null);
-  const [activeTarget, setActiveTarget] = useState(null);
-
-  const onSelectFile = (e, target) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        const img = new Image();
-        img.onload = () => {
-          const w = img.width;
-          const h = img.height;
-          const pts = [
-            { x: w * 0.1, y: h * 0.1 },
-            { x: w * 0.9, y: h * 0.1 },
-            { x: w * 0.9, y: h * 0.9 },
-            { x: w * 0.1, y: h * 0.9 }
-          ];
-          if (target === 'front') {
-            setFrontImage(ev.target.result);
-            setFrontPts(pts);
-            setCroppedFront(null);
-            setIsEnhanced(false);
-            setFinalFront(null);
-            setTimeout(() => generateLivePreview(target, pts, ev.target.result), 100);
-          } else {
-            setBackImage(ev.target.result);
-            setBackPts(pts);
-            setCroppedBack(null);
-            setIsEnhanced(false);
-            setFinalBack(null);
-            setTimeout(() => generateLivePreview(target, pts, ev.target.result), 100);
-          }
-        };
-        img.src = ev.target.result;
-      };
-      reader.readAsDataURL(e.target.files[0]);
-    }
-  };
-
-  const handleMouseDown = (e, index, target) => {
-    e.preventDefault();
-    setDraggingIndex(index);
-    setActiveTarget(target);
-  };
-
-  const handleMouseMove = (e) => {
-    if (draggingIndex === null || !activeTarget) return;
-    const imgRef = activeTarget === 'front' ? frontImgRef.current : backImgRef.current;
-    if (!imgRef) return;
-
-    const rect = imgRef.getBoundingClientRect();
-    const scaleX = imgRef.naturalWidth / rect.width;
-    const scaleY = imgRef.naturalHeight / rect.height;
-
-    let x = (e.clientX - rect.left) * scaleX;
-    let y = (e.clientY - rect.top) * scaleY;
-
-    x = Math.max(0, Math.min(imgRef.naturalWidth, x));
-    y = Math.max(0, Math.min(imgRef.naturalHeight, y));
-
-    const setPts = activeTarget === 'front' ? setFrontPts : setBackPts;
-    const currentPts = activeTarget === 'front' ? frontPts : backPts;
-    
-    const newPts = [...currentPts];
-    newPts[draggingIndex] = { x, y };
-    setPts(newPts);
-
-    // Update Live Preview while dragging
-    generateLivePreview(activeTarget, newPts);
-  };
-
-  const handleMouseUp = () => {
-    setDraggingIndex(null);
-    setActiveTarget(null);
-  };
-
-  const getAffineTransformMatrix = (src, dst) => {
-    const x1 = src[0].x, y1 = src[0].y;
-    const x2 = src[1].x, y2 = src[1].y;
-    const x3 = src[2].x, y3 = src[2].y;
-    const u1 = dst[0].x, v1 = dst[0].y;
-    const u2 = dst[1].x, v2 = dst[1].y;
-    const u3 = dst[2].x, v3 = dst[2].y;
-
-    const denom = (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3);
-    const a = ((u1 - u3) * (y2 - y3) - (u2 - u3) * (y1 - y3)) / denom;
-    const b = ((x1 - x3) * (u2 - u3) - (x2 - x3) * (u1 - u3)) / denom;
-    const c = ((v1 - v3) * (y2 - y3) - (v2 - v3) * (y1 - y3)) / denom;
-    const d = ((x1 - x3) * (v2 - v3) - (x2 - x3) * (v1 - v3)) / denom;
-    const e = u3 - a * x3 - b * y3;
-    const f = v3 - c * x3 - d * y3;
-
-    return [a, b, c, d, e, f];
-  };
-
-  const dist = (p1, p2) => Math.sqrt(Math.pow(p2.x - p1.x, 2) + Math.pow(p2.y - p1.y, 2));
-
-  // Generate Live Preview (Fast, low-resolution render for preview)
-  const generateLivePreview = (target, pts, imgSrc = null) => {
-    const imgRef = target === 'front' ? frontImgRef.current : backImgRef.current;
-    if (!imgRef || !pts) return;
-
-    const p1 = pts[0], p2 = pts[1], p3 = pts[2], p4 = pts[3];
-    const rawW = Math.max(50, Math.round(Math.max(dist(p1, p2), dist(p3, p4))));
-    const rawH = Math.max(50, Math.round(Math.max(dist(p1, p4), dist(p2, p3))));
-
-    const maxPreviewSize = 200;
-    let scale = 1;
-    if (rawW > rawH) scale = maxPreviewSize / rawW;
-    else scale = maxPreviewSize / rawH;
-    if (scale > 1) scale = 1;
-
-    const outW = Math.round(rawW * scale);
-    const outH = Math.round(rawH * scale);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, outW, outH);
-
-    const sP1 = { x: p1.x * scale, y: p1.y * scale };
-    const sP2 = { x: p2.x * scale, y: p2.y * scale };
-    const sP3 = { x: p3.x * scale, y: p3.y * scale };
-    const sP4 = { x: p4.x * scale, y: p4.y * scale };
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(-1, -1); ctx.lineTo(outW + 1, -1); ctx.lineTo(outW + 1, outH + 1); ctx.closePath();
-    ctx.clip();
-    const m1 = getAffineTransformMatrix([sP1, sP2, sP3], [{x:0,y:0}, {x:outW,y:0}, {x:outW,y:outH}]);
-    ctx.transform(m1[0], m1[2], m1[1], m1[3], m1[4], m1[5]);
-    ctx.drawImage(imgRef, 0, 0);
-    ctx.restore();
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(-1, -1); ctx.lineTo(outW + 1, outH + 1); ctx.lineTo(-1, outH + 1); ctx.closePath();
-    ctx.clip();
-    const m2 = getAffineTransformMatrix([sP1, sP3, sP4], [{x:0,y:0}, {x:outW,y:outH}, {x:0,y:outH}]);
-    ctx.transform(m2[0], m2[2], m2[1], m2[3], m2[4], m2[5]);
-    ctx.drawImage(imgRef, 0, 0);
-    ctx.restore();
-
-    setLivePreview(prev => ({ ...prev, [target]: canvas.toDataURL('image/jpeg', 0.8) }));
-  };
-
-  const handleConfirmCrop = (target) => {
-    const imgRef = target === 'front' ? frontImgRef.current : backImgRef.current;
-    const pts = target === 'front' ? frontPts : backPts;
-
-    if (!imgRef || !pts) return;
-
-    const p1 = pts[0], p2 = pts[1], p3 = pts[2], p4 = pts[3];
-    const outW = Math.round(Math.max(dist(p1, p2), dist(p3, p4)));
-    const outH = Math.round(Math.max(dist(p1, p4), dist(p2, p3)));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, outW, outH);
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(-1, -1); ctx.lineTo(outW + 1, -1); ctx.lineTo(outW + 1, outH + 1); ctx.closePath();
-    ctx.clip();
-    const m1 = getAffineTransformMatrix([p1, p2, p3], [{x:0,y:0}, {x:outW,y:0}, {x:outW,y:outH}]);
-    ctx.transform(m1[0], m1[2], m1[1], m1[3], m1[4], m1[5]);
-    ctx.drawImage(imgRef, 0, 0);
-    ctx.restore();
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(-1, -1); ctx.lineTo(outW + 1, outH + 1); ctx.lineTo(-1, outH + 1); ctx.closePath();
-    ctx.clip();
-    const m2 = getAffineTransformMatrix([p1, p3, p4], [{x:0,y:0}, {x:outW,y:outH}, {x:0,y:outH}]);
-    ctx.transform(m2[0], m2[2], m2[1], m2[3], m2[4], m2[5]);
-    ctx.drawImage(imgRef, 0, 0);
-    ctx.restore();
-
-    const dataURL = canvas.toDataURL('image/jpeg', 0.95);
-    if (target === 'front') setCroppedFront(dataURL);
-    else setCroppedBack(dataURL);
-  };
-
-  const handleEnhance = async () => {
-    setIsProcessing(true);
-    const enhanceImage = (imgUrl) => new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width * 2;
-        canvas.height = img.height * 2;
-        const ctx = canvas.getContext('2d');
-        ctx.filter = 'contrast(125%) saturate(130%) brightness(105%)';
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', 0.95));
-      };
-      img.src = imgUrl;
+/* ---------- helpers ---------- */
+async function loadFile(file) {
+  let src;
+  try {
+    src = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    src = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i);
+      i.onerror = rej;
+      i.src = URL.createObjectURL(file);
     });
+  }
+  const w0 = src.width || src.naturalWidth;
+  const h0 = src.height || src.naturalHeight;
+  const s = Math.min(1, MAXSIDE / Math.max(w0, h0));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w0 * s);
+  c.height = Math.round(h0 * s);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
 
-    if (croppedFront) setFinalFront(await enhanceImage(croppedFront));
-    if (croppedBack) setFinalBack(await enhanceImage(croppedBack));
-    setIsEnhanced(true);
-    setIsProcessing(false);
-  };
+function rotate90(c) {
+  const o = document.createElement('canvas');
+  o.width = c.height;
+  o.height = c.width;
+  const x = o.getContext('2d');
+  x.translate(o.width, 0);
+  x.rotate(Math.PI / 2);
+  x.drawImage(c, 0, 0);
+  return o;
+}
 
-  const buildA4Canvas = async () => {
-    const dpi = 150; 
-    const canvas = document.createElement('canvas');
-    canvas.width = 1240; 
-    canvas.height = 1754;
-    const ctx = canvas.getContext('2d');
-    
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    
-    const loadImage = (url) => new Promise(resolve => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.src = url;
-    });
+// Auto detect: kinara theke background rong dhore card-er bounding box khuje
+function detect(canvas) {
+  const s = Math.min(1, 500 / Math.max(canvas.width, canvas.height));
+  const w = Math.max(10, Math.round(canvas.width * s));
+  const h = Math.max(10, Math.round(canvas.height * s));
+  const sm = document.createElement('canvas');
+  sm.width = w;
+  sm.height = h;
+  const ctx = sm.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(canvas, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data;
 
-    const selectedSize = cardSizes[cardType];
-    const cardW_px = (selectedSize.w / 25.4) * dpi;
-    const cardH_px = (selectedSize.h / 25.4) * dpi;
-    const gap_px = 20;
-
-    const x = (canvas.width - cardW_px) / 2;
-    let y = (canvas.height - (cardH_px * 2 + gap_px)) / 2;
-
-    const frontImg = finalFront ? await loadImage(finalFront) : null;
-    const backImg = finalBack ? await loadImage(finalBack) : null;
-
-    const drawCard = (img) => {
-      if (!img) return;
-
-      ctx.strokeStyle = '#CCCCCC';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(x, y, cardW_px, cardH_px);
-
-      const imgRatio = img.width / img.height;
-      const cardRatio = cardW_px / cardH_px;
-      let dw, dh, dx, dy;
-
-      if (imgRatio > cardRatio) {
-        dh = cardH_px; dw = dh * imgRatio; dx = x - (dw - cardW_px) / 2; dy = y;
-      } else {
-        dw = cardW_px; dh = dw / imgRatio; dx = x; dy = y - (dh - cardH_px) / 2;
+  const m = Math.max(2, Math.round(0.03 * Math.min(w, h)));
+  const R = [], G = [], B = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (x < m || x >= w - m || y < m || y >= h - m) {
+        const i = (y * w + x) * 4;
+        R.push(d[i]); G.push(d[i + 1]); B.push(d[i + 2]);
       }
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(x, y, cardW_px, cardH_px);
-      ctx.clip();
-      ctx.drawImage(img, dx, dy, dw, dh);
-      ctx.restore();
-
-      y += cardH_px + gap_px;
-    };
-
-    if (frontImg) drawCard(frontImg);
-    if (backImg) drawCard(backImg);
-    
-    return canvas;
-  };
-
-  const handleDownloadA4PDF = async () => {
-    const pdf = new jsPDF('p', 'mm', 'a4');
-    const selectedSize = cardSizes[cardType];
-    const gap = 5; 
-    const x = (210 - selectedSize.w) / 2;
-    const y = (297 - (selectedSize.h * 2 + gap)) / 2;
-
-    const frontData = finalFront || croppedFront;
-    const backData = finalBack || croppedBack;
-
-    if (frontData) pdf.addImage(frontData, 'JPEG', x, y, selectedSize.w, selectedSize.h, undefined, 'FAST');
-    if (backData) pdf.addImage(backData, 'JPEG', x, y + selectedSize.h + gap, selectedSize.w, selectedSize.h, undefined, 'FAST');
-    
-    pdf.save('id-card-exact-size.pdf');
-  };
-
-  const handleDirectA4Print = async () => {
-    const canvas = await buildA4Canvas();
-    const dataUrl = canvas.toDataURL('image/png');
-    const win = window.open('', '_blank');
-    win.document.write(`<img src="${dataUrl}" style="width:100%;" onload="window.print();">`);
-  };
-
-  const renderCropper = (target) => {
-    const imgSrc = target === 'front' ? frontImage : backImage;
-    const pts = target === 'front' ? frontPts : backPts;
-    const imgRef = target === 'front' ? frontImgRef : backImgRef;
-    const cropped = target === 'front' ? croppedFront : croppedBack;
-
-    if (!imgSrc) return null;
-
-    if (cropped) {
-      return (
-        <div>
-          <img src={isEnhanced && target === 'front' ? finalFront : isEnhanced && target === 'back' ? finalBack : cropped} alt="Cropped" style={{ maxWidth: '100%', borderRadius: '8px', marginBottom: '10px', border: '1px solid rgba(255,255,255,0.2)' }} />
-          {!isEnhanced && (
-            <button onClick={() => target === 'front' ? setCroppedFront(null) : setCroppedBack(null)} className="d-btn-orange" style={{ padding: '8px 16px', border: 'none', cursor: 'pointer', fontSize: '12px' }}>
-              পুনরায় করুন
-            </button>
-          )}
-        </div>
-      );
     }
+  }
+  const med = (a) => a.sort((p, q) => p - q)[a.length >> 1];
+  const br = med(R), bg = med(G), bb = med(B);
 
-    return (
-      <div style={{ position: 'relative', display: 'inline-block', touchAction: 'none' }}
-           onMouseMove={handleMouseMove} onMouseUp={handleMouseUp} onMouseLeave={handleMouseUp}
-      >
-        <img ref={imgRef} src={imgSrc} alt="Source" style={{ maxWidth: '300px', maxHeight: '300px', pointerEvents: 'none', userSelect: 'none' }} />
-        {pts && (
-          <svg style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
-            <polygon points={`${pts[0].x},${pts[0].y} ${pts[1].x},${pts[1].y} ${pts[2].x},${pts[2].y} ${pts[3].x},${pts[3].y}`} fill="rgba(168,85,247,0.2)" stroke="#a855f7" strokeWidth="2" />
-            <line x1={pts[0].x} y1={pts[0].y} x2={pts[2].x} y2={pts[2].y} stroke="#a855f7" strokeWidth="1" strokeDasharray="5,5" />
-            <line x1={pts[1].x} y1={pts[1].y} x2={pts[3].x} y2={pts[3].y} stroke="#a855f7" strokeWidth="1" strokeDasharray="5,5" />
-          </svg>
-        )}
-        {pts && pts.map((pt, i) => {
-          const rect = imgRef.current ? imgRef.current.getBoundingClientRect() : { width: 300, height: 300 };
-          const scaleX = imgRef.current ? imgRef.current.naturalWidth / rect.width : 1;
-          const scaleY = imgRef.current ? imgRef.current.naturalHeight / rect.height : 1;
-          const dispX = pt.x / scaleX;
-          const dispY = pt.y / scaleY;
+  const dist = new Uint16Array(w * h);
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < w * h; i++) {
+    const v = Math.abs(d[i * 4] - br) + Math.abs(d[i * 4 + 1] - bg) + Math.abs(d[i * 4 + 2] - bb);
+    dist[i] = v;
+    hist[Math.min(255, Math.round(v / 3))]++;
+  }
+  // Otsu
+  const total = w * h;
+  let sumAll = 0;
+  for (let i = 0; i < 256; i++) sumAll += i * hist[i];
+  let wB = 0, sumB = 0, best = 0, bin = 10;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i];
+    if (!wB) continue;
+    const wF = total - wB;
+    if (!wF) break;
+    sumB += i * hist[i];
+    const mB = sumB / wB, mF = (sumAll - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) { best = between; bin = i; }
+  }
+  const thr = Math.max(bin * 3, 30);
 
-          return (
-            <div
-              key={i}
-              onMouseDown={(e) => handleMouseDown(e, i, target)}
-              style={{
-                position: 'absolute', left: dispX - 12, top: dispY - 12,
-                width: 24, height: 24, borderRadius: '50%',
-                background: '#a855f7', border: '2px solid white',
-                cursor: 'pointer', boxShadow: '0 0 10px rgba(168,85,247,0.8)',
-                touchAction: 'none'
-              }}
-            />
-          );
-        })}
-
-        {/* Live Preview Box */}
-        <div style={{ marginTop: '15px', textAlign: 'center', background: 'rgba(0,0,0,0.3)', padding: '10px', borderRadius: '8px' }}>
-          <p style={{ color: 'rgba(255,255,255,0.6)', fontSize: '12px', margin: '0 0 5px 0' }}>👁️ Live Preview (ডট টানলে এখানে দেখাবে):</p>
-          <div style={{ width: '150px', height: '105px', background: '#fff', margin: '0 auto', borderRadius: '4px', overflow: 'hidden', display: 'flex', justifyContent: 'center', alignItems: 'center', border: '1px solid rgba(255,255,255,0.2)' }}>
-            {livePreview[target] ? (
-              <img src={livePreview[target]} alt="Live Preview" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} />
-            ) : (
-              <span style={{ color: '#888', fontSize: '12px' }}>Waiting...</span>
-            )}
-          </div>
-        </div>
-
-        <button onClick={() => handleConfirmCrop(target)} className={target === 'front' ? 'd-btn glow-btn' : 'd-btn-purple glow-btn-purple'} style={{ marginTop: '10px', padding: '8px 16px', border: 'none', cursor: 'pointer', fontSize: '12px', width: '100%', display: 'block' }}>
-          ✅ {target === 'front' ? 'সামনের' : 'পিছনের'} ছবি কনফার্ম করুন
-        </button>
-      </div>
-    );
+  const rows = new Array(h).fill(0), cols = new Array(w).fill(0);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (dist[y * w + x] > thr) { rows[y]++; cols[x]++; }
+  }
+  const maxR = Math.max(...rows), maxC = Math.max(...cols);
+  if (!maxR || !maxC) return FALLBACK;
+  const find = (arr, mx, rev) => {
+    const lim = 0.35 * mx;
+    if (!rev) { for (let i = 0; i < arr.length; i++) if (arr[i] >= lim) return i; }
+    else { for (let i = arr.length - 1; i >= 0; i--) if (arr[i] >= lim) return i; }
+    return rev ? arr.length - 1 : 0;
   };
+  const pad = 0.004;
+  const t = Math.max(0, find(rows, maxR, false) / h - pad);
+  const b = Math.min(1, (find(rows, maxR, true) + 1) / h + pad);
+  const l = Math.max(0, find(cols, maxC, false) / w - pad);
+  const r = Math.min(1, (find(cols, maxC, true) + 1) / w + pad);
+  const area = (b - t) * (r - l);
+  if (!(b > t) || !(r > l) || area < 0.08 || area > 0.985) return FALLBACK;
+  return { t, b, l, r };
+}
+
+function cropOut(side) {
+  const c = side.src;
+  const sx = Math.round(side.l * c.width), sy = Math.round(side.t * c.height);
+  const sw = Math.max(10, Math.round((side.r - side.l) * c.width));
+  const sh = Math.max(10, Math.round((side.b - side.t) * c.height));
+  let o = document.createElement('canvas');
+  o.width = sw; o.height = sh;
+  o.getContext('2d').drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
+  if (o.height > o.width) o = rotate90(o); // card-ke landscape-e rakhi
+  return o;
+}
+
+/* ---------- one side (front/back) ---------- */
+function SideBox({ title, side, setSide }) {
+  const cv = useRef(null);
+
+  useEffect(() => {
+    if (!side || !cv.current) return;
+    const c = cv.current;
+    const maxW = 380;
+    const k = Math.min(1, maxW / side.src.width);
+    c.width = Math.round(side.src.width * k);
+    c.height = Math.round(side.src.height * k);
+    const x = c.getContext('2d');
+    x.drawImage(side.src, 0, 0, c.width, c.height);
+    x.fillStyle = 'rgba(5,8,14,.62)';
+    const L = side.l * c.width, R = side.r * c.width, T = side.t * c.height, Bm = side.b * c.height;
+    x.fillRect(0, 0, c.width, T);
+    x.fillRect(0, Bm, c.width, c.height - Bm);
+    x.fillRect(0, T, L, Bm - T);
+    x.fillRect(R, T, c.width - R, Bm - T);
+    x.strokeStyle = '#2de2a0';
+    x.lineWidth = 2;
+    x.strokeRect(L, T, R - L, Bm - T);
+  }, [side]);
+
+  const onPick = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const src = await loadFile(f);
+    setSide({ src, ...detect(src) });
+  };
+  const upd = (k, v) => setSide({ ...side, [k]: v });
+  const rot = () => {
+    const src = rotate90(side.src);
+    setSide({ src, ...detect(src) });
+  };
+  const redo = () => setSide({ ...side, ...detect(side.src) });
 
   return (
-    <div className="deepin-body" style={{ minHeight: '100vh', paddingTop: '150px', paddingBottom: '40px' }}
-         onMouseMove={handleMouseMove} onMouseUp={handleMouseUp} onMouseLeave={handleMouseUp}
-    >
-      <div style={{ maxWidth: '900px', margin: '0 auto', padding: '0 20px', textAlign: 'center' }}>
-        <h1 style={{ color: 'white', marginBottom: '10px' }}>🆔 ID Card to A4 (Exact Size Print)</h1>
-        <p style={{ color: 'rgba(255,255,255,0.6)', marginBottom: '30px' }}>৪টি বেগুনি বিন্দু টেনে কার্ডের ঠিক কোণায় বসান। নিচ থেকে কার্ডের ধরন সিলেক্ট করে প্রিন্ট করুন।</p>
-        
-        <div className="glass-3d" style={{ padding: '30px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '30px', marginBottom: '30px' }}>
-            <div>
-              <label style={{ display: 'block', color: 'white', marginBottom: '10px', fontWeight: 600 }}>সামনের ছবি (Front)</label>
-              {!frontImage ? (
-                <div style={{ border: '2px dashed rgba(78,110,242,0.5)', borderRadius: '12px', padding: '20px', background: 'rgba(0,0,0,0.2)' }}>
-                  <input type="file" accept="image/*" onChange={(e) => onSelectFile(e, 'front')} style={{ color: 'rgba(255,255,255,0.5)', fontSize: '12px' }} />
-                </div>
-              ) : renderCropper('front')}
-            </div>
-
-            <div>
-              <label style={{ display: 'block', color: 'white', marginBottom: '10px', fontWeight: 600 }}>পিছনের ছবি (Back)</label>
-              {!backImage ? (
-                <div style={{ border: '2px dashed rgba(168,85,247,0.5)', borderRadius: '12px', padding: '20px', background: 'rgba(0,0,0,0.2)' }}>
-                  <input type="file" accept="image/*" onChange={(e) => onSelectFile(e, 'back')} style={{ color: 'rgba(255,255,255,0.5)', fontSize: '12px' }} />
-                </div>
-              ) : renderCropper('back')}
-            </div>
+    <div className="idp-box">
+      <h3>{title}</h3>
+      {!side ? (
+        <label className="idp-drop">
+          <i className="fas fa-cloud-arrow-up"></i>
+          <span>ছবি বেছে নিন (JPG/PNG)</span>
+          <input type="file" accept="image/*" onChange={onPick} hidden />
+        </label>
+      ) : (
+        <>
+          <canvas ref={cv} className="idp-prev" />
+          <div className="idp-row">
+            <button className="idp-mini" onClick={redo}>অটো ক্রপ আবার</button>
+            <button className="idp-mini" onClick={rot}>ঘোরান 90°</button>
+            <label className="idp-mini">ছবি বদলান<input type="file" accept="image/*" onChange={onPick} hidden /></label>
           </div>
+          <details className="idp-adj">
+            <summary>হাতে ঠিক করুন</summary>
+            {[['t', 'উপর', 0, 0.45], ['b', 'নিচ', 0.55, 1], ['l', 'বাম', 0, 0.45], ['r', 'ডান', 0.55, 1]].map(([k, n, mn, mx]) => (
+              <label key={k} className="idp-sl">
+                <span>{n}</span>
+                <input type="range" min={mn} max={mx} step="0.002" value={side[k]} onChange={(e) => upd(k, parseFloat(e.target.value))} />
+              </label>
+            ))}
+          </details>
+        </>
+      )}
+    </div>
+  );
+}
 
-          {croppedFront && croppedBack && !isEnhanced && (
-            <>
-              <div style={{ marginBottom: '20px' }}>
-                <label style={{ color: 'rgba(255,255,255,0.8)', fontWeight: '600', display: 'block', marginBottom: '10px' }}>কার্ডের ধরন সিলেক্ট করুন:</label>
-                <select value={cardType} onChange={(e) => setCardType(e.target.value)} className="d-input" style={{ maxWidth: '300px', margin: '0 auto' }}>
-                  <option value="id-landscape" style={{background: '#1a1c2e'}}>ID Card - Landscape (85.6x54mm)</option>
-                  <option value="id-portrait" style={{background: '#1a1c2e'}}>ID Card - Portrait (54x85.6mm)</option>
-                  <option value="nid-landscape" style={{background: '#1a1c2e'}}>NID Card - Landscape (85.6x53.98mm)</option>
-                  <option value="nid-portrait" style={{background: '#1a1c2e'}}>NID Card - Portrait (53.98x85.6mm)</option>
-                  <option value="student-landscape" style={{background: '#1a1c2e'}}>Student ID - Landscape (85.6x54mm)</option>
-                  <option value="student-portrait" style={{background: '#1a1c2e'}}>Student ID - Portrait (54x85.6mm)</option>
-                  <option value="business-landscape" style={{background: '#1a1c2e'}}>Business Card - Landscape (85x55mm)</option>
-                  <option value="business-portrait" style={{background: '#1a1c2e'}}>Business Card - Portrait (55x85mm)</option>
-                </select>
-              </div>
+/* ---------- page ---------- */
+export default function IdCardPrint() {
+  const [front, setFront] = useState(null);
+  const [back, setBack] = useState(null);
+  const [pcs, setPcs] = useState(2);
+  const [width, setWidth] = useState(85.6);
+  const [cut, setCut] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
 
-              <button onClick={handleEnhance} disabled={isProcessing} className="neon-3d-btn" style={{ width: '100%', padding: '14px', fontSize: '16px', marginBottom: '20px', opacity: isProcessing ? 0.5 : 1 }}>
-                {isProcessing ? '⏳ ম্যাজিক ফিল্টার প্রসেসিং হচ্ছে...' : '✨ Upscale & Enhance (Magic Filter)'}
-              </button>
-            </>
-          )}
+  const layout = useMemo(() => {
+    const ref = front || back;
+    if (!ref) return null;
+    const c0 = (ref.r - ref.l) * ref.src.width;
+    const c1 = (ref.b - ref.t) * ref.src.height;
+    const aspect = c1 > c0 ? c0 / c1 : c1 / c0;
+    const W = Math.min(95, Math.max(40, Number(width) || 85.6));
+    const H = W * aspect;
+    const gap = 6, margin = 10;
+    const rows = Math.max(1, Math.floor((297 - 2 * margin + gap) / (H + gap)));
+    const n = Math.max(1, Math.min(100, Math.floor(Number(pcs) || 1)));
+    const items = front && back ? n * 2 : n;
+    const perPage = rows * 2;
+    return { W, H, gap, margin, rows, n, items, pages: Math.ceil(items / perPage), perPage };
+  }, [front, back, pcs, width]);
 
-          {isEnhanced && (
-            <>
-              <div style={{ marginBottom: '20px' }}>
-                <label style={{ color: 'rgba(255,255,255,0.8)', fontWeight: '600', display: 'block', marginBottom: '10px' }}>কার্ডের ধরন সিলেক্ট করুন:</label>
-                <select value={cardType} onChange={(e) => setCardType(e.target.value)} className="d-input" style={{ maxWidth: '300px', margin: '0 auto' }}>
-                  <option value="id-landscape" style={{background: '#1a1c2e'}}>ID Card - Landscape (85.6x54mm)</option>
-                  <option value="id-portrait" style={{background: '#1a1c2e'}}>ID Card - Portrait (54x85.6mm)</option>
-                  <option value="nid-landscape" style={{background: '#1a1c2e'}}>NID Card - Landscape (85.6x53.98mm)</option>
-                  <option value="nid-portrait" style={{background: '#1a1c2e'}}>NID Card - Portrait (53.98x85.6mm)</option>
-                  <option value="student-landscape" style={{background: '#1a1c2e'}}>Student ID - Landscape (85.6x54mm)</option>
-                  <option value="student-portrait" style={{background: '#1a1c2e'}}>Student ID - Portrait (54x85.6mm)</option>
-                  <option value="business-landscape" style={{background: '#1a1c2e'}}>Business Card - Landscape (85x55mm)</option>
-                  <option value="business-portrait" style={{background: '#1a1c2e'}}>Business Card - Portrait (55x85mm)</option>
-                </select>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '15px' }}>
-                <button onClick={handleDownloadA4PDF} className="d-btn-orange glow-btn-orange" style={{ padding: '12px', border: 'none', cursor: 'pointer' }}>💾 Save as A4 PDF</button>
-                <button onClick={handleDirectA4Print} className="d-btn glow-btn" style={{ padding: '12px', border: 'none', cursor: 'pointer' }}>🖨️ Direct A4 Print</button>
-              </div>
-            </>
-          )}
+  async function build() {
+    if (!layout) return null;
+    setBusy(true); setErr('');
+    try {
+      const { jsPDF } = await import('jspdf');
+      const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+      const imgs = [front, back].filter(Boolean).map((s) => cropOut(s).toDataURL('image/jpeg', 0.95));
+      const list = [];
+      for (let i = 0; i < layout.n; i++) imgs.forEach((im) => list.push(im));
+      const { W, H, gap, margin, rows, perPage } = layout;
+      const x0 = (210 - (2 * W + gap)) / 2;
+      list.forEach((im, i) => {
+        if (i > 0 && i % perPage === 0) doc.addPage();
+        const k = i % perPage;
+        const col = k % 2, row = Math.floor(k / 2);
+        const x = x0 + col * (W + gap), y = margin + row * (H + gap);
+        doc.addImage(im, 'JPEG', x, y, W, H);
+        if (cut) { doc.setDrawColor(170); doc.setLineWidth(0.15); doc.rect(x, y, W, H); }
+      });
+      return doc;
+    } catch (e) {
+      setErr('PDF বানাতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const download = async () => { const d = await build(); if (d) d.save('id-card-print.pdf'); };
+  const preview = async () => { const d = await build(); if (d) window.open(d.output('bloburl'), '_blank'); };
+
+  return (
+    <div className="idp">
+      <style dangerouslySetInnerHTML={{ __html: css }} />
+      <div className="idp-wrap">
+        <Link href="/online-tools" className="idp-back">← সব টুলস</Link>
+        <h1>আইডি কার্ড প্রিন্ট রেডি</h1>
+        <p className="idp-lead">NID, ড্রাইভিং লাইসেন্স, স্টুডেন্ট কার্ড বা যেকোনো আইডি কার্ডের সামনে ও পেছনের ছবি দিন। কার্ড নিজে নিজে ক্রপ হবে, কয়টা কপি লাগবে লিখুন, A4 PDF রেডি হবে।</p>
+
+        <div className="idp-grid">
+          <SideBox title="সামনের দিক" side={front} setSide={setFront} />
+          <SideBox title="পেছনের দিক (ঐচ্ছিক)" side={back} setSide={setBack} />
         </div>
+
+        <div className="idp-panel">
+          <label className="idp-f">
+            <span>কয় সেট প্রিন্ট হবে?</span>
+            <input type="number" min="1" max="100" value={pcs} onChange={(e) => setPcs(e.target.value)} />
+          </label>
+          <label className="idp-f">
+            <span>কার্ডের প্রস্থ (mm)</span>
+            <input type="number" min="40" max="95" step="0.1" value={width} onChange={(e) => setWidth(e.target.value)} />
+          </label>
+          <label className="idp-chk">
+            <input type="checkbox" checked={cut} onChange={(e) => setCut(e.target.checked)} />
+            <span>কাটার জন্য হালকা বর্ডার</span>
+          </label>
+        </div>
+
+        {layout && (
+          <p className="idp-info">
+            কার্ডের মাপ প্রায় {layout.W.toFixed(1)} × {layout.H.toFixed(1)} mm। এক পাতায় {layout.perPage}টি কার্ড বসবে, মোট {layout.items}টি কার্ড, {layout.pages} পাতা।
+          </p>
+        )}
+        {err && <p className="idp-err">{err}</p>}
+
+        <div className="idp-actions">
+          <button className="idp-btn p" onClick={download} disabled={!layout || busy}>{busy ? 'তৈরি হচ্ছে...' : 'PDF ডাউনলোড'}</button>
+          <button className="idp-btn g" onClick={preview} disabled={!layout || busy}>প্রিভিউ / প্রিন্ট</button>
+        </div>
+
+        <p className="idp-note">
+          ছবি আপনার ব্রাউজারেই থাকে, কোনো সার্ভারে যায় না। প্রিন্টে &quot;Actual size / 100%&quot; বেছে নিন, নইলে কার্ডের মাপ বদলে যাবে। শুধু নিজের বা অনুমতিপ্রাপ্ত কার্ডের কপি করুন। অটো ক্রপ ঠিক না হলে &quot;হাতে ঠিক করুন&quot; ব্যবহার করুন।
+        </p>
       </div>
     </div>
   );
 }
+
+const css = `
+.idp{color:#f1f5f9;padding:24px 0 80px;--n:#2de2a0}
+.idp *{box-sizing:border-box}
+.idp-wrap{max-width:980px;margin:0 auto;padding:0 20px}
+.idp-back{color:#9aa7b8;text-decoration:none;font-size:.9rem}
+.idp-back:hover{color:var(--n)}
+.idp h1{font-size:clamp(1.6rem,3.4vw,2.4rem);margin:14px 0 8px;color:#fff}
+.idp-lead{color:#9aa7b8;max-width:44em;margin-bottom:26px;line-height:1.7}
+.idp-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:18px}
+.idp-box{border:1px solid #26303a;background:rgba(18,22,30,.78);border-radius:14px;padding:18px;transition:border-color .25s,box-shadow .25s}
+.idp-box:hover{border-color:var(--n);box-shadow:0 0 0 1px var(--n),0 0 22px rgba(45,226,160,.35)}
+.idp-box h3{font-size:1.05rem;margin-bottom:12px;color:#fff}
+.idp-drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;height:200px;border:1.5px dashed rgba(45,226,160,.5);border-radius:12px;cursor:pointer;color:#c3d1de;text-align:center}
+.idp-drop i{font-size:1.8rem;color:var(--n)}
+.idp-prev{width:100%;height:auto;border-radius:10px;display:block}
+.idp-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.idp-mini{padding:7px 12px;border:1px solid #2f3b47;border-radius:8px;background:transparent;color:#e6edf5;font-size:.82rem;cursor:pointer}
+.idp-mini:hover{border-color:var(--n);color:var(--n)}
+.idp-adj{margin-top:12px;color:#c3d1de;font-size:.9rem}
+.idp-adj summary{cursor:pointer}
+.idp-sl{display:flex;align-items:center;gap:10px;margin-top:8px}
+.idp-sl span{width:34px;color:#9aa7b8}
+.idp-sl input{flex:1;accent-color:#2de2a0}
+.idp-panel{display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end;margin-top:22px;padding:18px;border:1px solid #26303a;border-radius:14px;background:rgba(18,22,30,.78)}
+.idp-f{display:flex;flex-direction:column;gap:6px;font-size:.9rem;color:#c3d1de}
+.idp-f input[type=number]{width:140px;padding:10px 12px;border-radius:8px;border:1px solid #2f3b47;background:#0d1118;color:#fff;font-size:1rem}
+.idp-f input:focus{outline:none;border-color:var(--n);box-shadow:0 0 12px rgba(45,226,160,.35)}
+.idp-chk{display:flex;align-items:center;gap:8px;color:#c3d1de;font-size:.9rem}
+.idp-chk input{accent-color:#2de2a0;width:18px;height:18px}
+.idp-info{margin-top:16px;color:#d6fff0;font-size:.95rem}
+.idp-err{margin-top:10px;color:#ff8a7a}
+.idp-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:18px}
+.idp-btn{padding:13px 26px;border-radius:10px;font-weight:600;font-size:1rem;cursor:pointer;border:none;transition:transform .2s,box-shadow .2s}
+.idp-btn:hover:not(:disabled){transform:translateY(-2px)}
+.idp-btn:disabled{opacity:.5;cursor:not-allowed}
+.idp-btn.p{background:var(--n);color:#04140d;box-shadow:0 0 22px rgba(45,226,160,.45)}
+.idp-btn.g{background:transparent;color:#fff;border:1.5px solid rgba(45,226,160,.55)}
+.idp-note{margin-top:22px;color:#8696a8;font-size:.85rem;line-height:1.7;max-width:50em}
+@media (max-width:720px){.idp-grid{grid-template-columns:1fr}}
+`;
