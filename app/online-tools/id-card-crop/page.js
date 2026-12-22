@@ -39,75 +39,189 @@ function rotate90(c) {
   return o;
 }
 
-// Auto detect: kinara theke background rong dhore card-er bounding box khuje
+// Auto detect (v2): kinara (edge) + background-rong + card-er onupat, tin-ta mile card-er chaar kinara khuje
 function detect(canvas) {
-  const s = Math.min(1, 500 / Math.max(canvas.width, canvas.height));
-  const w = Math.max(10, Math.round(canvas.width * s));
-  const h = Math.max(10, Math.round(canvas.height * s));
+  const s = Math.min(1, 400 / Math.max(canvas.width, canvas.height));
+  const w = Math.max(30, Math.round(canvas.width * s));
+  const h = Math.max(30, Math.round(canvas.height * s));
   const sm = document.createElement('canvas');
   sm.width = w;
   sm.height = h;
   const ctx = sm.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(canvas, 0, 0, w, h);
   const d = ctx.getImageData(0, 0, w, h).data;
+  const N = w * h;
 
+  // gray + halka blur
+  const g0 = new Float32Array(N);
+  for (let i = 0; i < N; i++) g0[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  const g = new Float32Array(N);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    g[i] = (g0[i - w - 1] + g0[i - w] + g0[i - w + 1] + g0[i - 1] + g0[i] + g0[i + 1] + g0[i + w - 1] + g0[i + w] + g0[i + w + 1]) / 9;
+  }
+  const gx = new Float32Array(N), gy = new Float32Array(N);
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) {
+    const i = y * w + x;
+    gx[i] = Math.abs(g[i + 1] - g[i - 1]);
+    gy[i] = Math.abs(g[i + w] - g[i - w]);
+  }
+  // prefix sums
+  const W1 = w + 1, H1 = h + 1;
+  const rowPref = new Float32Array(h * W1);
+  const colPref = new Float32Array(w * H1);
+  let totalEdge = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    rowPref[y * W1 + x + 1] = rowPref[y * W1 + x] + gy[y * w + x];
+    colPref[x * H1 + y + 1] = colPref[x * H1 + y] + gx[y * w + x];
+    totalEdge += gx[y * w + x] + gy[y * w + x];
+  }
+  const meanEdge = totalEdge / N / 2 + 1e-6;
+
+  // background rong (kinara theke) -> foreground mask
   const m = Math.max(2, Math.round(0.03 * Math.min(w, h)));
   const R = [], G = [], B = [];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (x < m || x >= w - m || y < m || y >= h - m) {
-        const i = (y * w + x) * 4;
-        R.push(d[i]); G.push(d[i + 1]); B.push(d[i + 2]);
-      }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (x < m || x >= w - m || y < m || y >= h - m) {
+      const i = (y * w + x) * 4;
+      R.push(d[i]); G.push(d[i + 1]); B.push(d[i + 2]);
     }
   }
   const med = (a) => a.sort((p, q) => p - q)[a.length >> 1];
   const br = med(R), bg = med(G), bb = med(B);
-
-  const dist = new Uint16Array(w * h);
+  const dist = new Uint16Array(N);
   const hist = new Array(256).fill(0);
-  for (let i = 0; i < w * h; i++) {
+  for (let i = 0; i < N; i++) {
     const v = Math.abs(d[i * 4] - br) + Math.abs(d[i * 4 + 1] - bg) + Math.abs(d[i * 4 + 2] - bb);
     dist[i] = v;
     hist[Math.min(255, Math.round(v / 3))]++;
   }
-  // Otsu
-  const total = w * h;
   let sumAll = 0;
   for (let i = 0; i < 256; i++) sumAll += i * hist[i];
-  let wB = 0, sumB = 0, best = 0, bin = 10;
+  let wB = 0, sumB = 0, best0 = 0, bin = 10;
   for (let i = 0; i < 256; i++) {
     wB += hist[i];
     if (!wB) continue;
-    const wF = total - wB;
+    const wF = N - wB;
     if (!wF) break;
     sumB += i * hist[i];
     const mB = sumB / wB, mF = (sumAll - sumB) / wF;
     const between = wB * wF * (mB - mF) * (mB - mF);
-    if (between > best) { best = between; bin = i; }
+    if (between > best0) { best0 = between; bin = i; }
   }
-  const thr = Math.max(bin * 3, 30);
-
+  const thr = Math.min(Math.max(bin * 3, 26), 46);
+  const I = new Int32Array((w + 1) * (h + 1));
   const rows = new Array(h).fill(0), cols = new Array(w).fill(0);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    if (dist[y * w + x] > thr) { rows[y]++; cols[x]++; }
+  for (let y = 0; y < h; y++) {
+    let run = 0;
+    for (let x = 0; x < w; x++) {
+      const f = dist[y * w + x] > thr ? 1 : 0;
+      run += f;
+      if (f) { rows[y]++; cols[x]++; }
+      I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + run;
+    }
   }
+  const fgSum = (x1, y1, x2, y2) =>
+    I[y2 * (w + 1) + x2] - I[y1 * (w + 1) + x2] - I[y2 * (w + 1) + x1] + I[y1 * (w + 1) + x1];
+
+  // ager (projection) onuman, fallback + extra candidate
   const maxR = Math.max(...rows), maxC = Math.max(...cols);
-  if (!maxR || !maxC) return FALLBACK;
-  const find = (arr, mx, rev) => {
+  const first = (arr, mx, rev) => {
     const lim = 0.35 * mx;
-    if (!rev) { for (let i = 0; i < arr.length; i++) if (arr[i] >= lim) return i; }
-    else { for (let i = arr.length - 1; i >= 0; i--) if (arr[i] >= lim) return i; }
-    return rev ? arr.length - 1 : 0;
+    if (!rev) { for (let i = 0; i < arr.length; i++) if (arr[i] >= lim) return i; return 0; }
+    for (let i = arr.length - 1; i >= 0; i--) if (arr[i] >= lim) return i;
+    return arr.length - 1;
   };
+  let proj = null;
+  if (maxR && maxC) {
+    proj = { t: first(rows, maxR, false), b: first(rows, maxR, true), l: first(cols, maxC, false), r: first(cols, maxC, true) };
+  }
+
+  // candidate rekha (edge-er shobcheye shokto row/column)
+  const rowStr = [], colStr = [];
+  for (let y = 0; y < h; y++) rowStr.push(rowPref[y * W1 + w]);
+  for (let x = 0; x < w; x++) colStr.push(colPref[x * H1 + h]);
+  const peaks = (arr, lo, hi, n, sep) => {
+    const idx = [];
+    for (let i = lo; i < hi; i++) idx.push(i);
+    idx.sort((p, q) => arr[q] - arr[p]);
+    const out = [];
+    for (const i of idx) {
+      if (out.length >= n) break;
+      if (out.every((j) => Math.abs(j - i) >= sep)) out.push(i);
+    }
+    return out;
+  };
+  const rowC = peaks(rowStr, 3, h - 3, 14, 5);
+  const colC = peaks(colStr, 3, w - 3, 14, 5);
+  if (proj) {
+    rowC.push(proj.t, proj.b);
+    colC.push(proj.l, proj.r);
+  }
+
+  const hmean = (y, x1, x2) => {
+    let best = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const yy = y + dy;
+      if (yy < 1 || yy > h - 2) continue;
+      const v = (rowPref[yy * W1 + x2] - rowPref[yy * W1 + x1]) / (x2 - x1);
+      if (v > best) best = v;
+    }
+    return best;
+  };
+  const vmean = (x, y1, y2) => {
+    let best = 0;
+    for (let dx = -1; dx <= 1; dx++) {
+      const xx = x + dx;
+      if (xx < 1 || xx > w - 2) continue;
+      const v = (colPref[xx * H1 + y2] - colPref[xx * H1 + y1]) / (y2 - y1);
+      if (v > best) best = v;
+    }
+    return best;
+  };
+
+  let bestScore = 0, bestRect = null;
+  for (const y1 of rowC) for (const y2 of rowC) {
+    if (y2 - y1 < 0.15 * h) continue;
+    for (const x1 of colC) for (const x2 of colC) {
+      if (x2 - x1 < 0.15 * w) continue;
+      const rw = x2 - x1, rh = y2 - y1;
+      const area = (rw * rh) / N;
+      const a = Math.max(rw, rh) / Math.min(rw, rh);
+      if (a > 2.3) continue;
+      const sides = [hmean(y1, x1, x2), hmean(y2, x1, x2), vmean(x1, y1, y2), vmean(x2, y1, y2)];
+      const avg = (sides[0] + sides[1] + sides[2] + sides[3]) / 4 / meanEdge;
+      const mn = Math.min(...sides), mx = Math.max(...sides) + 1e-6;
+      const edgeScore = avg * (0.4 + 0.6 * (mn / mx));
+      // card-er bhitore foreground beshi, baire kom hole valo
+      const inside = fgSum(x1, y1, x2, y2) / (rw * rh);
+      const ex = Math.round(0.06 * w), ey = Math.round(0.06 * h);
+      const X1 = Math.max(0, x1 - ex), Y1 = Math.max(0, y1 - ey), X2 = Math.min(w, x2 + ex), Y2 = Math.min(h, y2 + ey);
+      const ringArea = (X2 - X1) * (Y2 - Y1) - rw * rh;
+      const outside = ringArea > 0.02 * N ? (fgSum(X1, Y1, X2, Y2) - fgSum(x1, y1, x2, y2)) / ringArea : 0;
+      const contrast = Math.max(0, inside - outside);
+      const prior = Math.exp(-Math.pow((a - 1.586) / 0.45, 2));
+      const score = edgeScore * (0.25 + contrast) * (0.15 + prior) * Math.pow(area, 0.6);
+      if (score > bestScore) { bestScore = score; bestRect = { x1, y1, x2, y2, area }; }
+    }
+  }
+
   const pad = 0.004;
-  const t = Math.max(0, find(rows, maxR, false) / h - pad);
-  const b = Math.min(1, (find(rows, maxR, true) + 1) / h + pad);
-  const l = Math.max(0, find(cols, maxC, false) / w - pad);
-  const r = Math.min(1, (find(cols, maxC, true) + 1) / w + pad);
-  const area = (b - t) * (r - l);
-  if (!(b > t) || !(r > l) || area < 0.08 || area > 0.985) return FALLBACK;
-  return { t, b, l, r };
+  if (bestRect && bestRect.area > 0.06 && bestRect.area < 0.99) {
+    return {
+      t: Math.max(0, bestRect.y1 / h - pad),
+      b: Math.min(1, (bestRect.y2 + 1) / h + pad),
+      l: Math.max(0, bestRect.x1 / w - pad),
+      r: Math.min(1, (bestRect.x2 + 1) / w + pad),
+    };
+  }
+  if (proj) {
+    const t = Math.max(0, proj.t / h - pad), bb2 = Math.min(1, (proj.b + 1) / h + pad);
+    const l = Math.max(0, proj.l / w - pad), r = Math.min(1, (proj.r + 1) / w + pad);
+    const area = (bb2 - t) * (r - l);
+    if (bb2 > t && r > l && area > 0.08 && area < 0.985) return { t, b: bb2, l, r };
+  }
+  return FALLBACK;
 }
 
 function cropOut(side) {
@@ -135,20 +249,29 @@ function fitCover(c, aspect) {
 }
 
 /* ---------- one side (front/back) ---------- */
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const LOUPE = 150;
+
 function SideBox({ title, side, setSide }) {
   const cv = useRef(null);
+  const lp = useRef(null);
+  const wrap = useRef(null);
+  const dragMode = useRef(null);
+  const sideRef = useRef(side);
+  sideRef.current = side;
+  const [drag, setDrag] = useState(null); // { x, y, fx, fy } -> magnifier
 
+  // preview + overlay + handles
   useEffect(() => {
     if (!side || !cv.current) return;
     const c = cv.current;
-    const maxW = 380;
-    const k = Math.min(1, maxW / side.src.width);
+    const k = Math.min(1, 380 / side.src.width);
     c.width = Math.round(side.src.width * k);
     c.height = Math.round(side.src.height * k);
     const x = c.getContext('2d');
     x.drawImage(side.src, 0, 0, c.width, c.height);
-    x.fillStyle = 'rgba(5,8,14,.62)';
     const L = side.l * c.width, R = side.r * c.width, T = side.t * c.height, Bm = side.b * c.height;
+    x.fillStyle = 'rgba(5,8,14,.62)';
     x.fillRect(0, 0, c.width, T);
     x.fillRect(0, Bm, c.width, c.height - Bm);
     x.fillRect(0, T, L, Bm - T);
@@ -156,7 +279,110 @@ function SideBox({ title, side, setSide }) {
     x.strokeStyle = '#2de2a0';
     x.lineWidth = 2;
     x.strokeRect(L, T, R - L, Bm - T);
+    // handles
+    x.fillStyle = '#2de2a0';
+    const hs = 6;
+    [[L, T], [R, T], [L, Bm], [R, Bm]].forEach(([hx, hy]) => { x.beginPath(); x.arc(hx, hy, hs + 1, 0, 6.2832); x.fill(); });
+    x.fillStyle = '#04140d';
+    x.strokeStyle = '#2de2a0';
+    [[(L + R) / 2, T], [(L + R) / 2, Bm], [L, (T + Bm) / 2], [R, (T + Bm) / 2]].forEach(([hx, hy]) => {
+      x.beginPath(); x.arc(hx, hy, hs, 0, 6.2832); x.fill(); x.stroke();
+    });
   }, [side]);
+
+  // magnifier
+  useEffect(() => {
+    if (!drag || !lp.current || !side) return;
+    const c = lp.current;
+    c.width = LOUPE;
+    c.height = LOUPE;
+    const x = c.getContext('2d');
+    const rect = cv.current.getBoundingClientRect();
+    const rs = 40 * (side.src.width / rect.width); // 40 screen-px er jayga boro kore dekhai
+    const cx = drag.fx * side.src.width, cy = drag.fy * side.src.height;
+    const sx0 = cx - rs / 2, sy0 = cy - rs / 2;
+    x.fillStyle = '#000';
+    x.fillRect(0, 0, LOUPE, LOUPE);
+    x.imageSmoothingEnabled = true;
+    x.drawImage(side.src, sx0, sy0, rs, rs, 0, 0, LOUPE, LOUPE);
+    const m = (fx, isX) => ((isX ? fx * side.src.width - sx0 : fx * side.src.height - sy0) * LOUPE) / rs;
+    x.strokeStyle = '#2de2a0';
+    x.lineWidth = 2;
+    x.strokeRect(m(side.l, true), m(side.t, false), m(side.r, true) - m(side.l, true), m(side.b, false) - m(side.t, false));
+    x.strokeStyle = 'rgba(255,255,255,.75)';
+    x.lineWidth = 1;
+    x.beginPath();
+    x.moveTo(LOUPE / 2, 0); x.lineTo(LOUPE / 2, LOUPE);
+    x.moveTo(0, LOUPE / 2); x.lineTo(LOUPE, LOUPE / 2);
+    x.stroke();
+  }, [drag, side]);
+
+  const point = (e) => {
+    const rect = cv.current.getBoundingClientRect();
+    return { rect, fx: clamp((e.clientX - rect.left) / rect.width, 0, 1), fy: clamp((e.clientY - rect.top) / rect.height, 0, 1) };
+  };
+
+  const hit = (e) => {
+    const s0 = sideRef.current;
+    if (!s0) return null;
+    const { rect, fx, fy } = point(e);
+    const Lx = s0.l * rect.width, Rx = s0.r * rect.width, Ty = s0.t * rect.height, By = s0.b * rect.height;
+    const px = fx * rect.width, py = fy * rect.height;
+    const cands = [
+      ['tl', Lx, Ty], ['tr', Rx, Ty], ['bl', Lx, By], ['br', Rx, By],
+      ['t', clamp(px, Lx, Rx), Ty], ['b', clamp(px, Lx, Rx), By],
+      ['l', Lx, clamp(py, Ty, By)], ['r', Rx, clamp(py, Ty, By)],
+    ];
+    let best = null, bd = Infinity;
+    for (const [mode, cx, cy] of cands) {
+      const dd = Math.hypot(px - cx, py - cy);
+      if (dd < bd) { bd = dd; best = mode; }
+    }
+    const thr = e.pointerType === 'touch' ? 30 : 16;
+    return bd <= thr ? best : null;
+  };
+
+  const onDown = (e) => {
+    const mode = hit(e);
+    if (!mode) return;
+    e.preventDefault();
+    cv.current.setPointerCapture(e.pointerId);
+    dragMode.current = mode;
+    onMove(e);
+  };
+
+  const onMove = (e) => {
+    const mode = dragMode.current;
+    if (!mode) {
+      if (cv.current) {
+        const hm = hit(e);
+        cv.current.style.cursor = !hm ? 'default' : hm === 't' || hm === 'b' ? 'ns-resize' : hm === 'l' || hm === 'r' ? 'ew-resize' : hm === 'tl' || hm === 'br' ? 'nwse-resize' : 'nesw-resize';
+      }
+      return;
+    }
+    const cur = sideRef.current;
+    const { fx, fy } = point(e);
+    const MIN = 0.05;
+    let { t, b, l, r } = cur;
+    if (mode.includes('t')) t = clamp(fy, 0, b - MIN);
+    if (mode.includes('b')) b = clamp(fy, t + MIN, 1);
+    if (mode.includes('l')) l = clamp(fx, 0, r - MIN);
+    if (mode.includes('r')) r = clamp(fx, l + MIN, 1);
+    setSide({ ...cur, t, b, l, r });
+    const focusX = mode.includes('l') ? l : mode.includes('r') ? r : fx;
+    const focusY = mode.includes('t') ? t : mode.includes('b') ? b : fy;
+    const wr = wrap.current.getBoundingClientRect();
+    let lx = e.clientX - wr.left - LOUPE / 2;
+    let ly = e.clientY - wr.top - LOUPE - 28;
+    if (ly < 0) ly = e.clientY - wr.top + 36; // upore jayga na thakle niche
+    lx = clamp(lx, 0, Math.max(0, wr.width - LOUPE));
+    setDrag({ x: lx, y: ly, fx: focusX, fy: focusY });
+  };
+
+  const onUp = () => {
+    dragMode.current = null;
+    setDrag(null);
+  };
 
   const onPick = async (e) => {
     const f = e.target.files?.[0];
@@ -182,18 +408,29 @@ function SideBox({ title, side, setSide }) {
         </label>
       ) : (
         <>
-          <canvas ref={cv} className="idp-prev" />
+          <div className="idp-canv" ref={wrap}>
+            <canvas
+              ref={cv}
+              className="idp-prev"
+              onPointerDown={onDown}
+              onPointerMove={onMove}
+              onPointerUp={onUp}
+              onPointerCancel={onUp}
+            />
+            {drag && <canvas ref={lp} className="idp-loupe" style={{ left: drag.x, top: drag.y }} />}
+          </div>
+          <p className="idp-hint">সবুজ কোণা বা কিনারার বিন্দু ধরে টানুন। টানার সময় ম্যাগনিফাই গ্লাসে কার্ডের কিনারা বড় করে দেখা যাবে।</p>
           <div className="idp-row">
             <button className="idp-mini" onClick={redo}>অটো ক্রপ আবার</button>
             <button className="idp-mini" onClick={rot}>ঘোরান 90°</button>
             <label className="idp-mini">ছবি বদলান<input type="file" accept="image/*" onChange={onPick} hidden /></label>
           </div>
           <details className="idp-adj">
-            <summary>হাতে ঠিক করুন</summary>
+            <summary>সূক্ষ্ম সমন্বয় (স্লাইডার)</summary>
             {[['t', 'উপর', 0, 0.45], ['b', 'নিচ', 0.55, 1], ['l', 'বাম', 0, 0.45], ['r', 'ডান', 0.55, 1]].map(([k, n, mn, mx]) => (
               <label key={k} className="idp-sl">
                 <span>{n}</span>
-                <input type="range" min={mn} max={mx} step="0.002" value={side[k]} onChange={(e) => upd(k, parseFloat(e.target.value))} />
+                <input type="range" min={mn} max={mx} step="0.001" value={side[k]} onChange={(e) => upd(k, parseFloat(e.target.value))} />
               </label>
             ))}
           </details>
@@ -337,7 +574,10 @@ const css = `
 .idp-box h3{font-size:1.05rem;margin-bottom:12px;color:#fff}
 .idp-drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;height:200px;border:1.5px dashed rgba(45,226,160,.5);border-radius:12px;cursor:pointer;color:#c3d1de;text-align:center}
 .idp-drop i{font-size:1.8rem;color:var(--n)}
-.idp-prev{width:100%;height:auto;border-radius:10px;display:block}
+.idp-canv{position:relative}
+.idp-prev{width:100%;height:auto;border-radius:10px;display:block;touch-action:none;user-select:none}
+.idp-loupe{position:absolute;width:150px;height:150px;border:2px solid #2de2a0;border-radius:14px;pointer-events:none;box-shadow:0 0 22px rgba(45,226,160,.6);z-index:5;background:#000}
+.idp-hint{margin-top:10px;color:#8696a8;font-size:.82rem;line-height:1.6}
 .idp-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .idp-mini{padding:7px 12px;border:1px solid #2f3b47;border-radius:8px;background:transparent;color:#e6edf5;font-size:.82rem;cursor:pointer}
 .idp-mini:hover{border-color:var(--n);color:var(--n)}
