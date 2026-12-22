@@ -4,8 +4,10 @@ import Link from 'next/link';
 
 const MAXSIDE = 2400;
 const FALLBACK = { t: 0.03, b: 0.97, l: 0.03, r: 0.97 };
+const CV_URL = 'https://docs.opencv.org/4.8.0/opencv.js';
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-/* ---------- helpers ---------- */
+/* ---------- file / canvas helpers ---------- */
 async function loadFile(file) {
   let src;
   try {
@@ -39,8 +41,102 @@ function rotate90(c) {
   return o;
 }
 
+/* ---------- OpenCV (kona khujar jonno, background-e load hoy) ---------- */
+let cvPromise = null;
+function loadCV() {
+  if (typeof window === 'undefined') return Promise.reject(new Error('ssr'));
+  if (window.cv && window.cv.Mat) return Promise.resolve(window.cv);
+  if (cvPromise) return cvPromise;
+  cvPromise = new Promise((resolve, reject) => {
+    let done = false;
+    const ok = (c) => { if (!done) { done = true; resolve(c); } };
+    const fail = (e) => { if (!done) { done = true; reject(e); } };
+    const sc = document.createElement('script');
+    sc.src = CV_URL;
+    sc.async = true;
+    sc.onerror = () => fail(new Error('load'));
+    sc.onload = () => {
+      const c = window.cv;
+      if (c instanceof Promise) { c.then((r) => { window.cv = r; ok(r); }).catch(fail); return; }
+      const t = setInterval(() => { if (window.cv && window.cv.Mat) { clearInterval(t); ok(window.cv); } }, 100);
+      setTimeout(() => { clearInterval(t); fail(new Error('timeout')); }, 60000);
+    };
+    document.body.appendChild(sc);
+  });
+  cvPromise.catch(() => { cvPromise = null; });
+  return cvPromise;
+}
+
+function orderPts(p) {
+  const sum = p.map((q) => q.x + q.y), diff = p.map((q) => q.y - q.x);
+  const tl = p[sum.indexOf(Math.min(...sum))], br = p[sum.indexOf(Math.max(...sum))];
+  const tr = p[diff.indexOf(Math.min(...diff))], bl = p[diff.indexOf(Math.max(...diff))];
+  return [tl, tr, br, bl];
+}
+function quadMetrics(q) {
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const w = (d(q[0], q[1]) + d(q[3], q[2])) / 2, h = (d(q[0], q[3]) + d(q[1], q[2])) / 2;
+  return { w, h, a: Math.max(w, h) / Math.max(1e-6, Math.min(w, h)) };
+}
+function quadArea(q) {
+  let s = 0;
+  for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4]; s += a.x * b.y - b.x * a.y; }
+  return Math.abs(s) / 2;
+}
+
+function detectCV(cv, smallCanvas) {
+  const w = smallCanvas.width, h = smallCanvas.height, N = w * h;
+  const cands = [];
+  const src = cv.imread(smallCanvas);
+  const gray = new cv.Mat(), blur = new cv.Mat();
+  cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+  cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+  const K = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+  const passes = [[50, 150], [25, 75], [80, 200]];
+  for (const [lo, hi] of passes) {
+    const edges = new cv.Mat(), dil = new cv.Mat();
+    cv.Canny(blur, edges, lo, hi);
+    cv.dilate(edges, dil, K, new cv.Point(-1, -1), 2);
+    const contours = new cv.MatVector(), hier = new cv.Mat();
+    cv.findContours(dil, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    for (let i = 0; i < contours.size(); i++) {
+      const cnt = contours.get(i);
+      const area = cv.contourArea(cnt);
+      if (area >= 0.04 * N) {
+        const peri = cv.arcLength(cnt, true);
+        const approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, 0.025 * peri, true);
+        let pts, kind;
+        if (approx.rows === 4 && cv.isContourConvex(approx)) {
+          pts = [];
+          for (let k = 0; k < 4; k++) pts.push({ x: approx.data32S[k * 2], y: approx.data32S[k * 2 + 1] });
+          kind = 1;
+        } else {
+          const r = cv.minAreaRect(cnt);
+          pts = cv.RotatedRect.points(r).map((v) => ({ x: v.x, y: v.y }));
+          kind = 0.7;
+        }
+        approx.delete();
+        const q = orderPts(pts);
+        const af = quadArea(q) / N, { a } = quadMetrics(q);
+        if (af > 0.04 && af < 0.96 && a < 2.4) {
+          const prior = Math.exp(-Math.pow((a - 1.586) / 0.5, 2));
+          cands.push({ q, score: Math.pow(af, 0.5) * (0.2 + prior) * kind });
+        }
+      }
+      cnt.delete();
+    }
+    contours.delete(); hier.delete(); edges.delete(); dil.delete();
+    if (cands.length && Math.max(...cands.map((c) => c.score)) > 0.35) break;
+  }
+  src.delete(); gray.delete(); blur.delete(); K.delete();
+  if (!cands.length) return null;
+  cands.sort((p, q) => q.score - p.score);
+  return { pts: cands[0].q.map((p) => ({ x: p.x / w, y: p.y / h })), score: cands[0].score };
+}
+
 // Auto detect (v2): kinara (edge) + background-rong + card-er onupat, tin-ta mile card-er chaar kinara khuje
-function detect(canvas) {
+function detectRect(canvas) {
   const s = Math.min(1, 400 / Math.max(canvas.width, canvas.height));
   const w = Math.max(30, Math.round(canvas.width * s));
   const h = Math.max(30, Math.round(canvas.height * s));
@@ -224,44 +320,97 @@ function detect(canvas) {
   return FALLBACK;
 }
 
-function cropOut(side) {
-  const c = side.src;
-  const sx = Math.round(side.l * c.width), sy = Math.round(side.t * c.height);
-  const sw = Math.max(10, Math.round((side.r - side.l) * c.width));
-  const sh = Math.max(10, Math.round((side.b - side.t) * c.height));
-  let o = document.createElement('canvas');
-  o.width = sw; o.height = sh;
-  o.getContext('2d').drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
-  if (o.height > o.width) o = rotate90(o); // card-ke landscape-e rakhi
-  return o;
+
+const rectToQuad = ({ t, b, l, r }) => [{ x: l, y: t }, { x: r, y: t }, { x: r, y: b }, { x: l, y: b }];
+const fullQuad = () => rectToQuad(FALLBACK);
+
+// Auto: age OpenCV, na parle shadharon (edge + rong) poddhoti
+async function autoQuad(canvas) {
+  try {
+    const cv = await loadCV();
+    const s = Math.min(1, 500 / Math.max(canvas.width, canvas.height));
+    const sm = document.createElement('canvas');
+    sm.width = Math.round(canvas.width * s);
+    sm.height = Math.round(canvas.height * s);
+    sm.getContext('2d').drawImage(canvas, 0, 0, sm.width, sm.height);
+    const r = detectCV(cv, sm);
+    if (r && r.score > 0.2) return { pts: r.pts, how: 'cv' };
+  } catch (e) { /* OpenCV load na hole niche-r poddhoti */ }
+  const rect = detectRect(canvas);
+  return { pts: rectToQuad(rect), how: 'js' };
 }
 
-// target maap-er aspect-e center theke fit kore (chobi chepte jay na)
-function fitCover(c, aspect) {
-  const ca = c.width / c.height;
-  let sx = 0, sy = 0, sw = c.width, sh = c.height;
-  if (ca > aspect) { sw = Math.round(c.height * aspect); sx = Math.round((c.width - sw) / 2); }
-  else if (ca < aspect) { sh = Math.round(c.width / aspect); sy = Math.round((c.height - sh) / 2); }
-  const o = document.createElement('canvas');
-  o.width = sw; o.height = sh;
-  o.getContext('2d').drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
-  return o;
+/* ---------- perspective crop (kono tera card-o shoja hoye jabe) ---------- */
+function orientPx(pts, W, H) {
+  const px = pts.map((p) => ({ x: p.x * W, y: p.y * H }));
+  const { w, h } = quadMetrics(px);
+  return h > w ? [px[3], px[0], px[1], px[2]] : px; // lomba card-ke landscape kori
 }
+
+function warpCard(srcCanvas, pts, outW, outH) {
+  const sw = srcCanvas.width, sh = srcCanvas.height;
+  const q = orientPx(pts, sw, sh);
+  const sd = srcCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
+  const out = document.createElement('canvas');
+  out.width = outW;
+  out.height = outH;
+  const octx = out.getContext('2d');
+  const od = octx.createImageData(outW, outH);
+  const [p0, p1, p2, p3] = q;
+  const dx1 = p1.x - p2.x, dx2 = p3.x - p2.x, dx3 = p0.x - p1.x + p2.x - p3.x;
+  const dy1 = p1.y - p2.y, dy2 = p3.y - p2.y, dy3 = p0.y - p1.y + p2.y - p3.y;
+  let g = 0, hh = 0;
+  if (Math.abs(dx3) > 1e-9 || Math.abs(dy3) > 1e-9) {
+    const den = dx1 * dy2 - dy1 * dx2;
+    g = (dx3 * dy2 - dy3 * dx2) / den;
+    hh = (dx1 * dy3 - dy1 * dx3) / den;
+  }
+  const a = p1.x - p0.x + g * p1.x, b = p3.x - p0.x + hh * p3.x, c = p0.x;
+  const d = p1.y - p0.y + g * p1.y, e = p3.y - p0.y + hh * p3.y, f = p0.y;
+  for (let j = 0; j < outH; j++) {
+    const v = (j + 0.5) / outH;
+    for (let i = 0; i < outW; i++) {
+      const u = (i + 0.5) / outW;
+      const den = g * u + hh * v + 1;
+      const x = (a * u + b * v + c) / den - 0.5, y = (d * u + e * v + f) / den - 0.5;
+      const x0 = Math.floor(x), y0 = Math.floor(y);
+      const fx = x - x0, fy = y - y0;
+      const o = (j * outW + i) * 4;
+      const xa = clamp(x0, 0, sw - 1), xb = clamp(x0 + 1, 0, sw - 1);
+      const ya = clamp(y0, 0, sh - 1), yb = clamp(y0 + 1, 0, sh - 1);
+      for (let k = 0; k < 3; k++) {
+        const v00 = sd[(ya * sw + xa) * 4 + k], v10 = sd[(ya * sw + xb) * 4 + k];
+        const v01 = sd[(yb * sw + xa) * 4 + k], v11 = sd[(yb * sw + xb) * 4 + k];
+        od.data[o + k] = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+      }
+      od.data[o + 3] = 255;
+    }
+  }
+  octx.putImageData(od, 0, 0);
+  return out;
+}
+
+const LOUPE = 150;
+const inPoly = (pt, poly) => {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y, xj = poly[j].x, yj = poly[j].y;
+    if (yi > pt.y !== yj > pt.y && pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
 
 /* ---------- one side (front/back) ---------- */
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-const LOUPE = 150;
-
 function SideBox({ title, side, setSide }) {
   const cv = useRef(null);
   const lp = useRef(null);
   const wrap = useRef(null);
-  const dragMode = useRef(null);
+  const dragRef = useRef(null);
   const sideRef = useRef(side);
   sideRef.current = side;
-  const [drag, setDrag] = useState(null); // { x, y, fx, fy } -> magnifier
+  const [drag, setDrag] = useState(null);
+  const [status, setStatus] = useState('');
 
-  // preview + overlay + handles
   useEffect(() => {
     if (!side || !cv.current) return;
     const c = cv.current;
@@ -270,27 +419,30 @@ function SideBox({ title, side, setSide }) {
     c.height = Math.round(side.src.height * k);
     const x = c.getContext('2d');
     x.drawImage(side.src, 0, 0, c.width, c.height);
-    const L = side.l * c.width, R = side.r * c.width, T = side.t * c.height, Bm = side.b * c.height;
+    const P = side.pts.map((p) => ({ x: p.x * c.width, y: p.y * c.height }));
     x.fillStyle = 'rgba(5,8,14,.62)';
-    x.fillRect(0, 0, c.width, T);
-    x.fillRect(0, Bm, c.width, c.height - Bm);
-    x.fillRect(0, T, L, Bm - T);
-    x.fillRect(R, T, c.width - R, Bm - T);
+    x.beginPath();
+    x.rect(0, 0, c.width, c.height);
+    x.moveTo(P[0].x, P[0].y);
+    P.slice(1).forEach((p) => x.lineTo(p.x, p.y));
+    x.closePath();
+    x.fill('evenodd');
     x.strokeStyle = '#2de2a0';
     x.lineWidth = 2;
-    x.strokeRect(L, T, R - L, Bm - T);
-    // handles
+    x.beginPath();
+    x.moveTo(P[0].x, P[0].y);
+    P.slice(1).forEach((p) => x.lineTo(p.x, p.y));
+    x.closePath();
+    x.stroke();
     x.fillStyle = '#2de2a0';
-    const hs = 6;
-    [[L, T], [R, T], [L, Bm], [R, Bm]].forEach(([hx, hy]) => { x.beginPath(); x.arc(hx, hy, hs + 1, 0, 6.2832); x.fill(); });
+    P.forEach((p) => { x.beginPath(); x.arc(p.x, p.y, 7, 0, 6.2832); x.fill(); });
     x.fillStyle = '#04140d';
-    x.strokeStyle = '#2de2a0';
-    [[(L + R) / 2, T], [(L + R) / 2, Bm], [L, (T + Bm) / 2], [R, (T + Bm) / 2]].forEach(([hx, hy]) => {
-      x.beginPath(); x.arc(hx, hy, hs, 0, 6.2832); x.fill(); x.stroke();
+    P.forEach((p, i) => {
+      const n = P[(i + 1) % 4];
+      x.beginPath(); x.arc((p.x + n.x) / 2, (p.y + n.y) / 2, 5.5, 0, 6.2832); x.fill(); x.stroke();
     });
   }, [side]);
 
-  // magnifier
   useEffect(() => {
     if (!drag || !lp.current || !side) return;
     const c = lp.current;
@@ -298,17 +450,20 @@ function SideBox({ title, side, setSide }) {
     c.height = LOUPE;
     const x = c.getContext('2d');
     const rect = cv.current.getBoundingClientRect();
-    const rs = 40 * (side.src.width / rect.width); // 40 screen-px er jayga boro kore dekhai
+    const rs = 40 * (side.src.width / rect.width);
     const cx = drag.fx * side.src.width, cy = drag.fy * side.src.height;
     const sx0 = cx - rs / 2, sy0 = cy - rs / 2;
     x.fillStyle = '#000';
     x.fillRect(0, 0, LOUPE, LOUPE);
-    x.imageSmoothingEnabled = true;
     x.drawImage(side.src, sx0, sy0, rs, rs, 0, 0, LOUPE, LOUPE);
-    const m = (fx, isX) => ((isX ? fx * side.src.width - sx0 : fx * side.src.height - sy0) * LOUPE) / rs;
+    const M = side.pts.map((p) => ({ x: ((p.x * side.src.width - sx0) * LOUPE) / rs, y: ((p.y * side.src.height - sy0) * LOUPE) / rs }));
     x.strokeStyle = '#2de2a0';
     x.lineWidth = 2;
-    x.strokeRect(m(side.l, true), m(side.t, false), m(side.r, true) - m(side.l, true), m(side.b, false) - m(side.t, false));
+    x.beginPath();
+    x.moveTo(M[0].x, M[0].y);
+    M.slice(1).forEach((p) => x.lineTo(p.x, p.y));
+    x.closePath();
+    x.stroke();
     x.strokeStyle = 'rgba(255,255,255,.75)';
     x.lineWidth = 1;
     x.beginPath();
@@ -326,20 +481,20 @@ function SideBox({ title, side, setSide }) {
     const s0 = sideRef.current;
     if (!s0) return null;
     const { rect, fx, fy } = point(e);
-    const Lx = s0.l * rect.width, Rx = s0.r * rect.width, Ty = s0.t * rect.height, By = s0.b * rect.height;
+    const P = s0.pts.map((p) => ({ x: p.x * rect.width, y: p.y * rect.height }));
     const px = fx * rect.width, py = fy * rect.height;
-    const cands = [
-      ['tl', Lx, Ty], ['tr', Rx, Ty], ['bl', Lx, By], ['br', Rx, By],
-      ['t', clamp(px, Lx, Rx), Ty], ['b', clamp(px, Lx, Rx), By],
-      ['l', Lx, clamp(py, Ty, By)], ['r', Rx, clamp(py, Ty, By)],
-    ];
-    let best = null, bd = Infinity;
-    for (const [mode, cx, cy] of cands) {
-      const dd = Math.hypot(px - cx, py - cy);
-      if (dd < bd) { bd = dd; best = mode; }
-    }
     const thr = e.pointerType === 'touch' ? 30 : 16;
-    return bd <= thr ? best : null;
+    let best = null, bd = Infinity;
+    P.forEach((p, i) => { const dd = Math.hypot(px - p.x, py - p.y); if (dd < bd) { bd = dd; best = 'c' + i; } });
+    if (bd <= thr) return best;
+    bd = Infinity;
+    P.forEach((p, i) => {
+      const n = P[(i + 1) % 4];
+      const dd = Math.hypot(px - (p.x + n.x) / 2, py - (p.y + n.y) / 2);
+      if (dd < bd) { bd = dd; best = 'e' + i; }
+    });
+    if (bd <= thr) return best;
+    return inPoly({ x: px, y: py }, P) ? 'move' : null;
   };
 
   const onDown = (e) => {
@@ -347,55 +502,81 @@ function SideBox({ title, side, setSide }) {
     if (!mode) return;
     e.preventDefault();
     cv.current.setPointerCapture(e.pointerId);
-    dragMode.current = mode;
+    const { fx, fy } = point(e);
+    dragRef.current = { mode, sx: fx, sy: fy, pts0: sideRef.current.pts.map((p) => ({ ...p })) };
     onMove(e);
   };
 
   const onMove = (e) => {
-    const mode = dragMode.current;
-    if (!mode) {
+    const dg = dragRef.current;
+    if (!dg) {
       if (cv.current) {
         const hm = hit(e);
-        cv.current.style.cursor = !hm ? 'default' : hm === 't' || hm === 'b' ? 'ns-resize' : hm === 'l' || hm === 'r' ? 'ew-resize' : hm === 'tl' || hm === 'br' ? 'nwse-resize' : 'nesw-resize';
+        cv.current.style.cursor = !hm ? 'default' : hm === 'move' ? 'move' : 'crosshair';
       }
       return;
     }
-    const cur = sideRef.current;
     const { fx, fy } = point(e);
-    const MIN = 0.05;
-    let { t, b, l, r } = cur;
-    if (mode.includes('t')) t = clamp(fy, 0, b - MIN);
-    if (mode.includes('b')) b = clamp(fy, t + MIN, 1);
-    if (mode.includes('l')) l = clamp(fx, 0, r - MIN);
-    if (mode.includes('r')) r = clamp(fx, l + MIN, 1);
-    setSide({ ...cur, t, b, l, r });
-    const focusX = mode.includes('l') ? l : mode.includes('r') ? r : fx;
-    const focusY = mode.includes('t') ? t : mode.includes('b') ? b : fy;
+    const cur = sideRef.current;
+    const pts = dg.pts0.map((p) => ({ ...p }));
+    let focus = { x: fx, y: fy };
+    if (dg.mode[0] === 'c') {
+      const i = +dg.mode[1];
+      pts[i] = { x: fx, y: fy };
+      focus = pts[i];
+    } else {
+      let dx = fx - dg.sx, dy = fy - dg.sy;
+      const idx = dg.mode === 'move' ? [0, 1, 2, 3] : [+dg.mode[1], (+dg.mode[1] + 1) % 4];
+      const xs = idx.map((i) => dg.pts0[i].x), ys = idx.map((i) => dg.pts0[i].y);
+      dx = clamp(dx, -Math.min(...xs), 1 - Math.max(...xs));
+      dy = clamp(dy, -Math.min(...ys), 1 - Math.max(...ys));
+      idx.forEach((i) => { pts[i] = { x: dg.pts0[i].x + dx, y: dg.pts0[i].y + dy }; });
+      if (dg.mode !== 'move') {
+        const a = pts[idx[0]], b = pts[idx[1]];
+        focus = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      }
+    }
+    setSide({ ...cur, pts });
     const wr = wrap.current.getBoundingClientRect();
     let lx = e.clientX - wr.left - LOUPE / 2;
     let ly = e.clientY - wr.top - LOUPE - 28;
-    if (ly < 0) ly = e.clientY - wr.top + 36; // upore jayga na thakle niche
+    if (ly < 0) ly = e.clientY - wr.top + 36;
     lx = clamp(lx, 0, Math.max(0, wr.width - LOUPE));
-    setDrag({ x: lx, y: ly, fx: focusX, fy: focusY });
+    setDrag({ x: lx, y: ly, fx: focus.x, fy: focus.y });
   };
 
   const onUp = () => {
-    dragMode.current = null;
+    dragRef.current = null;
     setDrag(null);
+  };
+
+  const runAuto = async (src) => {
+    setStatus('অটো ক্রপ হচ্ছে... (প্রথমবার একটু সময় লাগতে পারে)');
+    const r = await autoQuad(src);
+    const full = quadArea(r.pts) > 0.9;
+    setStatus(full ? 'warn' : r.how === 'cv' ? 'cv' : 'js');
+    return r.pts;
   };
 
   const onPick = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const src = await loadFile(f);
-    setSide({ src, ...detect(src) });
+    setSide({ src, pts: fullQuad() });
+    const pts = await runAuto(src);
+    setSide({ src, pts });
   };
-  const upd = (k, v) => setSide({ ...side, [k]: v });
-  const rot = () => {
+  const rot = async () => {
     const src = rotate90(side.src);
-    setSide({ src, ...detect(src) });
+    setSide({ src, pts: fullQuad() });
+    const pts = await runAuto(src);
+    setSide({ src, pts });
   };
-  const redo = () => setSide({ ...side, ...detect(side.src) });
+  const redo = async () => {
+    const pts = await runAuto(side.src);
+    setSide({ ...side, pts });
+  };
+  const reset = () => setSide({ ...side, pts: fullQuad() });
 
   return (
     <div className="idp-box">
@@ -409,31 +590,23 @@ function SideBox({ title, side, setSide }) {
       ) : (
         <>
           <div className="idp-canv" ref={wrap}>
-            <canvas
-              ref={cv}
-              className="idp-prev"
-              onPointerDown={onDown}
-              onPointerMove={onMove}
-              onPointerUp={onUp}
-              onPointerCancel={onUp}
-            />
+            <canvas ref={cv} className="idp-prev" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} />
             {drag && <canvas ref={lp} className="idp-loupe" style={{ left: drag.x, top: drag.y }} />}
           </div>
-          <p className="idp-hint">সবুজ কোণা বা কিনারার বিন্দু ধরে টানুন। টানার সময় ম্যাগনিফাই গ্লাসে কার্ডের কিনারা বড় করে দেখা যাবে।</p>
+          {status === 'warn' ? (
+            <p className="idp-warn">কার্ড ঠিকমতো ধরা যায়নি। চারটি কোণা টেনে কার্ডের কোণায় বসান।</p>
+          ) : status === 'cv' || status === 'js' ? (
+            <p className="idp-stat">অটো ক্রপ হয়েছে। ঠিক না হলে কোণা টেনে ঠিক করুন।</p>
+          ) : status ? (
+            <p className="idp-stat">{status}</p>
+          ) : null}
+          <p className="idp-hint">চারটি সবুজ কোণা আলাদা আলাদা টেনে নিন (যেকোনো দিকে)। কিনারার মাঝের বিন্দু টানলে পুরো কিনারা সরবে, ভেতরে ধরে টানলে পুরো ফ্রেম সরবে। টানার সময় ম্যাগনিফাই গ্লাসে কার্ডের কিনারা বড় করে দেখা যাবে।</p>
           <div className="idp-row">
             <button className="idp-mini" onClick={redo}>অটো ক্রপ আবার</button>
+            <button className="idp-mini" onClick={reset}>ফ্রেম রিসেট</button>
             <button className="idp-mini" onClick={rot}>ঘোরান 90°</button>
             <label className="idp-mini">ছবি বদলান<input type="file" accept="image/*" onChange={onPick} hidden /></label>
           </div>
-          <details className="idp-adj">
-            <summary>সূক্ষ্ম সমন্বয় (স্লাইডার)</summary>
-            {[['t', 'উপর', 0, 0.45], ['b', 'নিচ', 0.55, 1], ['l', 'বাম', 0, 0.45], ['r', 'ডান', 0.55, 1]].map(([k, n, mn, mx]) => (
-              <label key={k} className="idp-sl">
-                <span>{n}</span>
-                <input type="range" min={mn} max={mx} step="0.001" value={side[k]} onChange={(e) => upd(k, parseFloat(e.target.value))} />
-              </label>
-            ))}
-          </details>
         </>
       )}
     </div>
@@ -450,6 +623,8 @@ export default function IdCardPrint() {
   const [cut, setCut] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+
+  useEffect(() => { loadCV().catch(() => {}); }, []); // background-e agei load kore rakhi
 
   const layout = useMemo(() => {
     const ref = front || back;
@@ -469,23 +644,25 @@ export default function IdCardPrint() {
   const autoSize = () => {
     const ref = front || back;
     if (!ref) return;
-    const c0 = (ref.r - ref.l) * ref.src.width;
-    const c1 = (ref.b - ref.t) * ref.src.height;
-    const aspect = c1 > c0 ? c0 / c1 : c1 / c0;
+    const q = orientPx(ref.pts, ref.src.width, ref.src.height);
+    const { w, h } = quadMetrics(q);
     const W = Number(width) || 85.6;
-    setHeight(Math.round(W * aspect * 10) / 10);
+    setHeight(Math.round(W * (h / w) * 10) / 10);
   };
 
   async function build() {
     if (!layout) return null;
     setBusy(true); setErr('');
     try {
+      await new Promise((r) => setTimeout(r, 30)); // "তৈরি হচ্ছে" দেখানোর সুযোগ
       const { jsPDF } = await import('jspdf');
       const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-      const imgs = [front, back].filter(Boolean).map((s) => fitCover(cropOut(s), layout.W / layout.H).toDataURL('image/jpeg', 0.95));
+      const { W, H, gap, margin, cols, perPage } = layout;
+      const outW = Math.min(1400, Math.round((W / 25.4) * 300));
+      const outH = Math.round((outW * H) / W);
+      const imgs = [front, back].filter(Boolean).map((s) => warpCard(s.src, s.pts, outW, outH).toDataURL('image/jpeg', 0.95));
       const list = [];
       for (let i = 0; i < layout.n; i++) imgs.forEach((im) => list.push(im));
-      const { W, H, gap, margin, cols, perPage } = layout;
       const x0 = (210 - (cols * W + (cols - 1) * gap)) / 2;
       list.forEach((im, i) => {
         if (i > 0 && i % perPage === 0) doc.addPage();
@@ -513,7 +690,7 @@ export default function IdCardPrint() {
       <div className="idp-wrap">
         <Link href="/online-tools" className="idp-back">← সব টুলস</Link>
         <h1>আইডি কার্ড প্রিন্ট রেডি</h1>
-        <p className="idp-lead">NID, ড্রাইভিং লাইসেন্স, স্টুডেন্ট কার্ড বা যেকোনো আইডি কার্ডের সামনে ও পেছনের ছবি দিন। কার্ড নিজে নিজে ক্রপ হবে, কয়টা কপি লাগবে লিখুন, A4 PDF রেডি হবে।</p>
+        <p className="idp-lead">NID, ড্রাইভিং লাইসেন্স, স্টুডেন্ট কার্ড বা যেকোনো আইডি কার্ডের সামনে ও পেছনের ছবি দিন। কার্ড নিজে নিজে ক্রপ হবে (তেরা করে তোলা হলেও সোজা হয়ে যাবে), কয়টা কপি লাগবে লিখুন, A4 PDF রেডি হবে।</p>
 
         <div className="idp-grid">
           <SideBox title="সামনের দিক" side={front} setSide={setFront} />
@@ -553,7 +730,7 @@ export default function IdCardPrint() {
         </div>
 
         <p className="idp-note">
-          ছবি আপনার ব্রাউজারেই থাকে, কোনো সার্ভারে যায় না। প্রিন্টে &quot;Actual size / 100%&quot; বেছে নিন, নইলে কার্ডের মাপ বদলে যাবে। শুধু নিজের বা অনুমতিপ্রাপ্ত কার্ডের কপি করুন। অটো ক্রপ ঠিক না হলে &quot;হাতে ঠিক করুন&quot; ব্যবহার করুন।
+          ছবি আপনার ব্রাউজারেই থাকে, কোনো সার্ভারে যায় না। প্রিন্টে &quot;Actual size / 100%&quot; বেছে নিন, নইলে কার্ডের মাপ বদলে যাবে। শুধু নিজের বা অনুমতিপ্রাপ্ত কার্ডের কপি করুন। অটো ক্রপ ঠিক না হলে চারটি কোণা টেনে ঠিক করুন।
         </p>
       </div>
     </div>
@@ -577,6 +754,8 @@ const css = `
 .idp-canv{position:relative}
 .idp-prev{width:100%;height:auto;border-radius:10px;display:block;touch-action:none;user-select:none}
 .idp-loupe{position:absolute;width:150px;height:150px;border:2px solid #2de2a0;border-radius:14px;pointer-events:none;box-shadow:0 0 22px rgba(45,226,160,.6);z-index:5;background:#000}
+.idp-stat{margin-top:8px;color:#d6fff0;font-size:.82rem}
+.idp-warn{margin-top:8px;color:#ffcf7a;font-size:.82rem}
 .idp-hint{margin-top:10px;color:#8696a8;font-size:.82rem;line-height:1.6}
 .idp-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .idp-mini{padding:7px 12px;border:1px solid #2f3b47;border-radius:8px;background:transparent;color:#e6edf5;font-size:.82rem;cursor:pointer}
