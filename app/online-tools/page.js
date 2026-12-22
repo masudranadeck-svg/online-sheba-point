@@ -7,7 +7,7 @@ export default function OnlineTools() {
   const [search, setSearch] = useState('');
 
   const tools = [
-    { name: 'ID Card Crop to PDF', link: '/online-tools/id-card-print', icon: 'fa-solid fa-id-card' },
+    { name: 'ID Card Crop to PDF', link: '/online-tools/id-card-crop', icon: 'fa-solid fa-id-card' },
     { name: 'Passport Photo Maker', link: '/online-tools/passport-photo-maker', icon: 'fa-solid fa-camera' },
     { name: 'Stamp Photo Maker', link: '/online-tools/stamp-photo-maker', icon: 'fa-solid fa-stamp' },
     { name: 'NID Front-Back Joiner', link: '/online-tools/nid-joiner', icon: 'fa-solid fa-file-lines' },
