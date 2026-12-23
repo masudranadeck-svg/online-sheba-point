@@ -41,38 +41,7 @@ function rotate90(c) {
   return o;
 }
 
-/* ---------- OpenCV (kona khujar jonno, background-e load hoy) ---------- */
-let cvPromise = null;
-function loadCV() {
-  if (typeof window === 'undefined') return Promise.reject(new Error('ssr'));
-  if (window.cv && window.cv.Mat) return Promise.resolve(window.cv);
-  if (cvPromise) return cvPromise;
-  cvPromise = new Promise((resolve, reject) => {
-    let done = false;
-    const ok = (c) => { if (!done) { done = true; resolve(c); } };
-    const fail = (e) => { if (!done) { done = true; reject(e); } };
-    const sc = document.createElement('script');
-    sc.src = CV_URL;
-    sc.async = true;
-    sc.onerror = () => fail(new Error('load'));
-    sc.onload = () => {
-      const c = window.cv;
-      if (c instanceof Promise) { c.then((r) => { window.cv = r; ok(r); }).catch(fail); return; }
-      const t = setInterval(() => { if (window.cv && window.cv.Mat) { clearInterval(t); ok(window.cv); } }, 100);
-      setTimeout(() => { clearInterval(t); fail(new Error('timeout')); }, 60000);
-    };
-    document.body.appendChild(sc);
-  });
-  cvPromise.catch(() => { cvPromise = null; });
-  return cvPromise;
-}
-
-function orderPts(p) {
-  const sum = p.map((q) => q.x + q.y), diff = p.map((q) => q.y - q.x);
-  const tl = p[sum.indexOf(Math.min(...sum))], br = p[sum.indexOf(Math.max(...sum))];
-  const tr = p[diff.indexOf(Math.min(...diff))], bl = p[diff.indexOf(Math.max(...diff))];
-  return [tl, tr, br, bl];
-}
+/* ---------- card-er kona khuja: OpenCV, alada Web Worker-e (page jate atke na jay) ---------- */
 function quadMetrics(q) {
   const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const w = (d(q[0], q[1]) + d(q[3], q[2])) / 2, h = (d(q[0], q[3]) + d(q[1], q[2])) / 2;
@@ -84,55 +53,129 @@ function quadArea(q) {
   return Math.abs(s) / 2;
 }
 
-function detectCV(cv, smallCanvas) {
-  const w = smallCanvas.width, h = smallCanvas.height, N = w * h;
-  const cands = [];
-  const src = cv.imread(smallCanvas);
-  const gray = new cv.Mat(), blur = new cv.Mat();
+const WORKER_CODE = `
+var CV_URL = '${CV_URL}';
+var ready = null;
+function loadCV() {
+  if (ready) return ready;
+  ready = new Promise(function (resolve, reject) {
+    try { importScripts(CV_URL); } catch (e) { reject(e); return; }
+    var c = self.cv;
+    if (c instanceof Promise) { c.then(function (r) { self.cv = r; resolve({ cv: r }); }).catch(reject); return; }
+    var t = setInterval(function () { if (self.cv && self.cv.Mat) { clearInterval(t); clearTimeout(to); resolve({ cv: self.cv }); } }, 100);
+    var to = setTimeout(function () { clearInterval(t); reject(new Error('timeout')); }, 90000);
+  });
+  return ready;
+}
+function orderPts(p) {
+  var sum = p.map(function (q) { return q.x + q.y; }), diff = p.map(function (q) { return q.y - q.x; });
+  var tl = p[sum.indexOf(Math.min.apply(null, sum))], br = p[sum.indexOf(Math.max.apply(null, sum))];
+  var tr = p[diff.indexOf(Math.min.apply(null, diff))], bl = p[diff.indexOf(Math.max.apply(null, diff))];
+  return [tl, tr, br, bl];
+}
+function qMetrics(q) {
+  var d = function (a, b) { return Math.hypot(a.x - b.x, a.y - b.y); };
+  var w = (d(q[0], q[1]) + d(q[3], q[2])) / 2, h = (d(q[0], q[3]) + d(q[1], q[2])) / 2;
+  return { a: Math.max(w, h) / Math.max(1e-6, Math.min(w, h)) };
+}
+function qArea(q) {
+  var s = 0;
+  for (var i = 0; i < 4; i++) { var a = q[i], b = q[(i + 1) % 4]; s += a.x * b.y - b.x * a.y; }
+  return Math.abs(s) / 2;
+}
+function detectCV(cv, w, h, rgba) {
+  var N = w * h, cands = [];
+  var src = cv.matFromImageData({ data: rgba, width: w, height: h });
+  var gray = new cv.Mat(), blur = new cv.Mat();
   cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
   cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
-  const K = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
-  const passes = [[50, 150], [25, 75], [80, 200]];
-  for (const [lo, hi] of passes) {
-    const edges = new cv.Mat(), dil = new cv.Mat();
-    cv.Canny(blur, edges, lo, hi);
+  var K = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+  var passes = [[50, 150], [25, 75], [80, 200]];
+  for (var pi = 0; pi < passes.length; pi++) {
+    var edges = new cv.Mat(), dil = new cv.Mat();
+    cv.Canny(blur, edges, passes[pi][0], passes[pi][1]);
     cv.dilate(edges, dil, K, new cv.Point(-1, -1), 2);
-    const contours = new cv.MatVector(), hier = new cv.Mat();
+    var contours = new cv.MatVector(), hier = new cv.Mat();
     cv.findContours(dil, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-    for (let i = 0; i < contours.size(); i++) {
-      const cnt = contours.get(i);
-      const area = cv.contourArea(cnt);
+    for (var i = 0; i < contours.size(); i++) {
+      var cnt = contours.get(i);
+      var area = cv.contourArea(cnt);
       if (area >= 0.04 * N) {
-        const peri = cv.arcLength(cnt, true);
-        const approx = new cv.Mat();
+        var peri = cv.arcLength(cnt, true);
+        var approx = new cv.Mat();
         cv.approxPolyDP(cnt, approx, 0.025 * peri, true);
-        let pts, kind;
+        var pts, kind;
         if (approx.rows === 4 && cv.isContourConvex(approx)) {
           pts = [];
-          for (let k = 0; k < 4; k++) pts.push({ x: approx.data32S[k * 2], y: approx.data32S[k * 2 + 1] });
+          for (var k = 0; k < 4; k++) pts.push({ x: approx.data32S[k * 2], y: approx.data32S[k * 2 + 1] });
           kind = 1;
         } else {
-          const r = cv.minAreaRect(cnt);
-          pts = cv.RotatedRect.points(r).map((v) => ({ x: v.x, y: v.y }));
+          var r = cv.minAreaRect(cnt);
+          pts = cv.RotatedRect.points(r).map(function (v) { return { x: v.x, y: v.y }; });
           kind = 0.7;
         }
         approx.delete();
-        const q = orderPts(pts);
-        const af = quadArea(q) / N, { a } = quadMetrics(q);
+        var q = orderPts(pts);
+        var af = qArea(q) / N, a = qMetrics(q).a;
         if (af > 0.04 && af < 0.96 && a < 2.4) {
-          const prior = Math.exp(-Math.pow((a - 1.586) / 0.5, 2));
-          cands.push({ q, score: Math.pow(af, 0.5) * (0.2 + prior) * kind });
+          var prior = Math.exp(-Math.pow((a - 1.586) / 0.5, 2));
+          cands.push({ q: q, score: Math.pow(af, 0.5) * (0.2 + prior) * kind });
         }
       }
       cnt.delete();
     }
     contours.delete(); hier.delete(); edges.delete(); dil.delete();
-    if (cands.length && Math.max(...cands.map((c) => c.score)) > 0.35) break;
+    if (cands.length && Math.max.apply(null, cands.map(function (c) { return c.score; })) > 0.35) break;
   }
   src.delete(); gray.delete(); blur.delete(); K.delete();
   if (!cands.length) return null;
-  cands.sort((p, q) => q.score - p.score);
-  return { pts: cands[0].q.map((p) => ({ x: p.x / w, y: p.y / h })), score: cands[0].score };
+  cands.sort(function (p, q) { return q.score - p.score; });
+  return { pts: cands[0].q.map(function (p) { return { x: p.x / w, y: p.y / h }; }), score: cands[0].score };
+}
+self.onmessage = function (e) {
+  var m = e.data;
+  if (m.warm) { loadCV().catch(function () {}); return; }
+  loadCV().then(function (holder) {
+    var res = detectCV(holder.cv, m.w, m.h, new Uint8ClampedArray(m.data));
+    self.postMessage({ id: m.id, result: res });
+  }).catch(function (err) {
+    self.postMessage({ id: m.id, result: null, error: String(err) });
+  });
+};
+`;
+
+let cvWorker = null;
+let cvSeq = 0;
+const cvPending = new Map();
+function getWorker() {
+  if (cvWorker) return cvWorker;
+  const blob = new Blob([WORKER_CODE], { type: 'text/javascript' });
+  const w = new Worker(URL.createObjectURL(blob));
+  w.onmessage = (e) => {
+    const p = cvPending.get(e.data.id);
+    if (p) { cvPending.delete(e.data.id); p(e.data.result || null); }
+  };
+  w.onerror = () => {
+    cvPending.forEach((p) => p(null));
+    cvPending.clear();
+    cvWorker = null;
+  };
+  cvWorker = w;
+  return w;
+}
+function warmCV() {
+  try { getWorker().postMessage({ warm: true }); } catch (e) { /* ignore */ }
+}
+function cvDetect(smallCanvas) {
+  return new Promise((resolve) => {
+    let w;
+    try { w = getWorker(); } catch (e) { resolve(null); return; }
+    const id = ++cvSeq;
+    const timer = setTimeout(() => { cvPending.delete(id); resolve(null); }, 45000);
+    cvPending.set(id, (r) => { clearTimeout(timer); resolve(r); });
+    const img = smallCanvas.getContext('2d').getImageData(0, 0, smallCanvas.width, smallCanvas.height);
+    w.postMessage({ id, w: smallCanvas.width, h: smallCanvas.height, data: img.data.buffer }, [img.data.buffer]);
+  });
 }
 
 // Auto detect (v2): kinara (edge) + background-rong + card-er onupat, tin-ta mile card-er chaar kinara khuje
@@ -327,15 +370,14 @@ const fullQuad = () => rectToQuad(FALLBACK);
 // Auto: age OpenCV, na parle shadharon (edge + rong) poddhoti
 async function autoQuad(canvas) {
   try {
-    const cv = await loadCV();
     const s = Math.min(1, 500 / Math.max(canvas.width, canvas.height));
     const sm = document.createElement('canvas');
     sm.width = Math.round(canvas.width * s);
     sm.height = Math.round(canvas.height * s);
-    sm.getContext('2d').drawImage(canvas, 0, 0, sm.width, sm.height);
-    const r = detectCV(cv, sm);
+    sm.getContext('2d', { willReadFrequently: true }).drawImage(canvas, 0, 0, sm.width, sm.height);
+    const r = await cvDetect(sm);
     if (r && r.score > 0.2) return { pts: r.pts, how: 'cv' };
-  } catch (e) { /* OpenCV load na hole niche-r poddhoti */ }
+  } catch (e) { /* worker na cholle niche-r poddhoti */ }
   const rect = detectRect(canvas);
   return { pts: rectToQuad(rect), how: 'js' };
 }
@@ -624,7 +666,7 @@ export default function IdCardPrint() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
-  useEffect(() => { loadCV().catch(() => {}); }, []); // background-e agei load kore rakhi
+  useEffect(() => { warmCV(); }, []); // worker-e agei load shuru (page atke na)
 
   const layout = useMemo(() => {
     const ref = front || back;
