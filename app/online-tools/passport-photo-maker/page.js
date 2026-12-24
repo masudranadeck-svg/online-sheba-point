@@ -27,7 +27,10 @@ async function loadFile(file) {
   const c = document.createElement('canvas');
   c.width = Math.round(w0 * s);
   c.height = Math.round(h0 * s);
-  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  const cx = c.getContext('2d');
+  cx.fillStyle = '#ffffff'; // transparent PNG hole kalo na hoye sada dekhabe
+  cx.fillRect(0, 0, c.width, c.height);
+  cx.drawImage(src, 0, 0, c.width, c.height);
   return c;
 }
 
@@ -172,60 +175,103 @@ function drawPage(items, border) {
   return c;
 }
 
-/* ---------- AI (free, browser-e chole: Swin2SR upscale + MODNet background) ---------- */
-let tjsP = null;
-const models = {};
-function loadTJS() {
-  if (!tjsP) {
-    tjsP = import(/* webpackIgnore: true */ /* turbopackIgnore: true */ TJS_URL).catch((e) => { tjsP = null; throw e; });
-  }
-  return tjsP;
-}
-const progressCb = (report) => (p) => {
-  if (p && p.status === 'progress' && typeof p.progress === 'number') report(`AI মডেল ডাউনলোড হচ্ছে ${Math.round(p.progress)}% (প্রথমবার শুধু)`);
-};
-async function withDevice(make) {
-  const devices = typeof navigator !== 'undefined' && navigator.gpu ? ['webgpu', 'wasm'] : ['wasm'];
-  let err;
-  for (const d of devices) { try { return await make(d); } catch (e) { err = e; } }
+/* ---------- AI (free): alada Web Worker-e chole, tai page atke na. timeout + cancel ache ---------- */
+const AI_WORKER = `
+var T = null, models = {};
+function lib() { if (!T) T = import('${TJS_URL}'); return T; }
+async function mk(make) {
+  var devices = (typeof navigator !== 'undefined' && navigator.gpu) ? ['webgpu', 'wasm'] : ['wasm'];
+  var err;
+  for (var i = 0; i < devices.length; i++) { try { return await make(devices[i]); } catch (e) { err = e; } }
   throw err;
 }
-function getUpscaler(report) {
-  if (!models.up) {
-    models.up = loadTJS().then((T) => withDevice((device) =>
-      T.pipeline('image-to-image', 'Xenova/swin2SR-classical-sr-x2-64', { dtype: 'fp32', device, progress_callback: progressCb(report) })
-    )).catch((e) => { models.up = null; throw e; });
-  }
-  return models.up;
+function toRGB(data, w, h) {
+  var o = new Uint8ClampedArray(w * h * 3), j = 0;
+  for (var i = 0; i < w * h; i++) { o[j++] = data[i * 4]; o[j++] = data[i * 4 + 1]; o[j++] = data[i * 4 + 2]; }
+  return o;
 }
-function getMatte(report) {
-  if (!models.bg) {
-    models.bg = loadTJS().then(async (T) => {
-      const model = await withDevice((device) => T.AutoModel.from_pretrained('Xenova/modnet', { dtype: 'fp32', device, progress_callback: progressCb(report) }));
-      const processor = await T.AutoProcessor.from_pretrained('Xenova/modnet');
-      return { T, model, processor };
-    }).catch((e) => { models.bg = null; throw e; });
+self.onmessage = async function (e) {
+  var m = e.data, id = m.id;
+  function prog(p) { if (p && p.status === 'progress') self.postMessage({ id: id, progress: Math.round(p.progress || 0) }); }
+  try {
+    var t = await lib();
+    var image = new t.RawImage(toRGB(new Uint8ClampedArray(m.data), m.w, m.h), m.w, m.h, 3);
+    if (m.type === 'up') {
+      if (!models.up) models.up = mk(function (device) {
+        return t.pipeline('image-to-image', 'Xenova/swin2SR-lightweight-x2-64', { dtype: 'fp32', device: device, progress_callback: prog });
+      });
+      var up = await models.up;
+      self.postMessage({ id: id, stage: 'infer' });
+      var out = await up(image);
+      if (Array.isArray(out)) out = out[0];
+      var copy = new Uint8ClampedArray(out.data);
+      self.postMessage({ id: id, result: { w: out.width, h: out.height, ch: out.channels, data: copy.buffer } }, [copy.buffer]);
+    } else {
+      if (!models.bg) models.bg = (async function () {
+        var model = await mk(function (device) { return t.AutoModel.from_pretrained('Xenova/modnet', { dtype: 'fp32', device: device, progress_callback: prog }); });
+        var processor = await t.AutoProcessor.from_pretrained('Xenova/modnet');
+        return { model: model, processor: processor };
+      })();
+      var b = await models.bg;
+      self.postMessage({ id: id, stage: 'infer' });
+      var px = await b.processor(image);
+      var res = await b.model({ input: px.pixel_values });
+      var mask = await t.RawImage.fromTensor(res.output[0].mul(255).to('uint8')).resize(m.w, m.h);
+      var ch = mask.channels || 1, alpha = new Uint8Array(m.w * m.h);
+      for (var i = 0; i < alpha.length; i++) alpha[i] = mask.data[i * ch];
+      self.postMessage({ id: id, result: { alpha: alpha.buffer } }, [alpha.buffer]);
+    }
+  } catch (err) {
+    self.postMessage({ id: id, error: String(err && err.message ? err.message : err) });
   }
-  return models.bg;
+};
+`;
+
+let aiWorker = null, aiSeq = 0, aiJob = null, aiDead = false;
+function killAI() {
+  aiDead = true; // ei session-e ar AI chalabo na (jate bar bar atke na)
+  if (aiWorker) { aiWorker.terminate(); aiWorker = null; }
+  if (aiJob) { const j = aiJob; aiJob = null; clearTimeout(j.timer); j.reject(new Error('stopped')); }
 }
-const toBlob = (c) => new Promise((r) => c.toBlob(r, 'image/png'));
+function aiCall(msg, transfer, report, label) {
+  return new Promise((resolve, reject) => {
+    if (aiDead) { reject(new Error('ai-off')); return; }
+    try {
+      if (!aiWorker) {
+        aiWorker = new Worker(URL.createObjectURL(new Blob([AI_WORKER], { type: 'text/javascript' })), { type: 'module' });
+        aiWorker.onmessage = (e) => {
+          const m = e.data;
+          if (!aiJob || m.id !== aiJob.id) return;
+          const j = aiJob;
+          if (m.error) { aiJob = null; clearTimeout(j.timer); j.reject(new Error(m.error)); }
+          else if (m.result) { aiJob = null; clearTimeout(j.timer); j.resolve(m.result); }
+          else if (m.stage === 'infer') { j.arm(100000); j.report(`${label} হচ্ছে...`); }
+          else if (typeof m.progress === 'number') { j.arm(120000); j.report(`${label}: মডেল ডাউনলোড ${m.progress}% (প্রথমবার শুধু)`); }
+        };
+        aiWorker.onerror = () => killAI();
+      }
+    } catch (e) { aiDead = true; reject(e); return; }
+    const job = { id: ++aiSeq, report, resolve, reject, timer: null };
+    job.arm = (ms) => { clearTimeout(job.timer); job.timer = setTimeout(() => killAI(), ms); };
+    aiJob = job;
+    job.arm(120000);
+    report(`${label}: AI প্রস্তুত হচ্ছে...`);
+    aiWorker.postMessage({ ...msg, id: job.id }, transfer);
+  });
+}
 
 async function aiUpscale(canvas, report) {
-  const T = await loadTJS();
-  const up = await getUpscaler(report);
-  report('AI আপস্কেল হচ্ছে...');
-  const raw = await T.RawImage.fromBlob(await toBlob(canvas));
-  let out = await up(raw);
-  if (Array.isArray(out)) out = out[0];
-  if (typeof out.toCanvas === 'function') return out.toCanvas();
+  const w = canvas.width, h = canvas.height;
+  const rgba = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+  const r = await aiCall({ type: 'up', w, h, data: rgba.buffer }, [rgba.buffer], report, 'AI আপস্কেল');
   const o = document.createElement('canvas');
-  o.width = out.width;
-  o.height = out.height;
-  const id = new ImageData(out.width, out.height);
-  for (let i = 0; i < out.width * out.height; i++) {
-    id.data[i * 4] = out.data[i * out.channels];
-    id.data[i * 4 + 1] = out.data[i * out.channels + 1];
-    id.data[i * 4 + 2] = out.data[i * out.channels + 2];
+  o.width = r.w;
+  o.height = r.h;
+  const id = new ImageData(r.w, r.h), d = new Uint8ClampedArray(r.data);
+  for (let i = 0; i < r.w * r.h; i++) {
+    id.data[i * 4] = d[i * r.ch];
+    id.data[i * 4 + 1] = d[i * r.ch + 1];
+    id.data[i * 4 + 2] = d[i * r.ch + 2];
     id.data[i * 4 + 3] = 255;
   }
   o.getContext('2d').putImageData(id, 0, 0);
@@ -233,17 +279,14 @@ async function aiUpscale(canvas, report) {
 }
 
 async function removeBg(canvas, bgColor, report) {
-  const { T, model, processor } = await getMatte(report);
-  report('ব্যাকগ্রাউন্ড সরানো হচ্ছে...');
-  const image = await T.RawImage.fromBlob(await toBlob(canvas));
-  const { pixel_values } = await processor(image);
-  const { output } = await model({ input: pixel_values });
-  const mask = await T.RawImage.fromTensor(output[0].mul(255).to('uint8')).resize(image.width, image.height);
   const w = canvas.width, h = canvas.height, ctx = canvas.getContext('2d');
-  const id = ctx.getImageData(0, 0, w, h), d = id.data, ch = mask.channels || 1;
+  const id = ctx.getImageData(0, 0, w, h);
+  const copy = new Uint8ClampedArray(id.data); // worker-e pathanor jonno
+  const r = await aiCall({ type: 'bg', w, h, data: copy.buffer }, [copy.buffer], report, 'ব্যাকগ্রাউন্ড');
+  const alpha = new Uint8Array(r.alpha), d = id.data;
   const [br, bg, bb] = hexToRgb(bgColor);
   for (let i = 0; i < w * h; i++) {
-    const a = mask.data[i * ch] / 255;
+    const a = alpha[i] / 255;
     d[i * 4] = d[i * 4] * a + br * (1 - a);
     d[i * 4 + 1] = d[i * 4 + 1] * a + bg * (1 - a);
     d[i * 4 + 2] = d[i * 4 + 2] * a + bb * (1 - a);
@@ -528,6 +571,9 @@ export default function PassportPhotoMaker() {
           <button className="pp-btn p" onClick={() => exportAs('pdf')} disabled={!persons.length || busy}>{busy ? 'তৈরি হচ্ছে...' : 'A4 PDF ডাউনলোড'}</button>
           <button className="pp-btn g" onClick={() => exportAs('print')} disabled={!persons.length || busy}>প্রিভিউ / প্রিন্ট</button>
           <button className="pp-btn g" onClick={() => exportAs('jpg')} disabled={!persons.length || busy}>JPG (প্রতি পাতা)</button>
+          {busy && (aiUp || bg) && (
+            <button className="pp-btn g" onClick={() => { killAI(); setStatus('AI বাদ দেওয়া হয়েছে, সাধারণ পদ্ধতিতে চলছে...'); }}>AI বাদ দিন (সরাসরি তৈরি করুন)</button>
+          )}
         </div>
 
         <p className="pp-note">
