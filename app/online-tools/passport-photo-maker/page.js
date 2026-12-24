@@ -5,33 +5,58 @@ import Link from 'next/link';
 /* 1.6 x 2 inch @300dpi = 480 x 600 px; A4 @300dpi = 2480 x 3508 px */
 const PW = 480, PH = 600, AR = PH / PW;
 const A4W = 2480, A4H = 3508, PER_PAGE = 20, MAX_PEOPLE = 20, MAXSIDE = 2400;
-const TJS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const hexToRgb = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
 
 /* ---------- file / image helpers ---------- */
-async function loadFile(file) {
-  let src;
-  try {
-    src = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  } catch {
-    src = await new Promise((res, rej) => {
-      const i = new Image();
-      i.onload = () => res(i);
-      i.onerror = rej;
-      i.src = URL.createObjectURL(file);
-    });
+// chobi ke ekdom faka (ekrokom rong) dekhale true
+function looksBlank(c) {
+  const w = c.width, h = c.height;
+  if (!w || !h) return true;
+  const d = c.getContext('2d').getImageData(0, 0, w, h).data;
+  const sx = Math.max(1, Math.floor(w / 24)), sy = Math.max(1, Math.floor(h / 24));
+  let f = null;
+  for (let y = 0; y < h; y += sy) for (let x = 0; x < w; x += sx) {
+    const i = (y * w + x) * 4;
+    if (!f) f = [d[i], d[i + 1], d[i + 2]];
+    else if (Math.abs(d[i] - f[0]) + Math.abs(d[i + 1] - f[1]) + Math.abs(d[i + 2] - f[2]) > 12) return false;
   }
+  return true;
+}
+
+function toCanvas(src) {
   const w0 = src.width || src.naturalWidth, h0 = src.height || src.naturalHeight;
   const s = Math.min(1, MAXSIDE / Math.max(w0, h0));
   const c = document.createElement('canvas');
   c.width = Math.round(w0 * s);
   c.height = Math.round(h0 * s);
-  const cx = c.getContext('2d');
+  const cx = c.getContext('2d', { willReadFrequently: true });
   cx.fillStyle = '#ffffff'; // transparent PNG hole kalo na hoye sada dekhabe
   cx.fillRect(0, 0, c.width, c.height);
   cx.drawImage(src, 0, 0, c.width, c.height);
   return c;
+}
+
+const decodeBitmap = (file) => createImageBitmap(file, { imageOrientation: 'from-image' });
+const decodeImg = (file) => new Promise((res, rej) => {
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => { res(img); setTimeout(() => URL.revokeObjectURL(url), 5000); };
+  img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('img')); };
+  img.src = url;
+});
+
+// ek poddhotite faka ashle onno poddhoti try kore
+async function loadFile(file) {
+  for (const method of [decodeBitmap, decodeImg]) {
+    try {
+      const s = await method(file);
+      const c = toCanvas(s);
+      if (s.close) s.close();
+      if (!looksBlank(c)) return c;
+    } catch (e) { /* porer poddhoti */ }
+  }
+  throw new Error('blank');
 }
 
 // bhalo quality-te boro/choto kora (choto korar shomoy dhape dhape)
@@ -175,146 +200,22 @@ function drawPage(items, border) {
   return c;
 }
 
-/* ---------- AI (free): alada Web Worker-e chole, tai page atke na. timeout + cancel ache ---------- */
-const AI_WORKER = `
-var T = null, models = {};
-function lib() { if (!T) T = import('${TJS_URL}'); return T; }
-async function mk(make) {
-  var devices = (typeof navigator !== 'undefined' && navigator.gpu) ? ['webgpu', 'wasm'] : ['wasm'];
-  var err;
-  for (var i = 0; i < devices.length; i++) { try { return await make(devices[i]); } catch (e) { err = e; } }
-  throw err;
-}
-function toRGB(data, w, h) {
-  var o = new Uint8ClampedArray(w * h * 3), j = 0;
-  for (var i = 0; i < w * h; i++) { o[j++] = data[i * 4]; o[j++] = data[i * 4 + 1]; o[j++] = data[i * 4 + 2]; }
-  return o;
-}
-self.onmessage = async function (e) {
-  var m = e.data, id = m.id;
-  function prog(p) { if (p && p.status === 'progress') self.postMessage({ id: id, progress: Math.round(p.progress || 0) }); }
-  try {
-    var t = await lib();
-    var image = new t.RawImage(toRGB(new Uint8ClampedArray(m.data), m.w, m.h), m.w, m.h, 3);
-    if (m.type === 'up') {
-      if (!models.up) models.up = mk(function (device) {
-        return t.pipeline('image-to-image', 'Xenova/swin2SR-lightweight-x2-64', { dtype: 'fp32', device: device, progress_callback: prog });
-      });
-      var up = await models.up;
-      self.postMessage({ id: id, stage: 'infer' });
-      var out = await up(image);
-      if (Array.isArray(out)) out = out[0];
-      var copy = new Uint8ClampedArray(out.data);
-      self.postMessage({ id: id, result: { w: out.width, h: out.height, ch: out.channels, data: copy.buffer } }, [copy.buffer]);
-    } else {
-      if (!models.bg) models.bg = (async function () {
-        var model = await mk(function (device) { return t.AutoModel.from_pretrained('Xenova/modnet', { dtype: 'fp32', device: device, progress_callback: prog }); });
-        var processor = await t.AutoProcessor.from_pretrained('Xenova/modnet');
-        return { model: model, processor: processor };
-      })();
-      var b = await models.bg;
-      self.postMessage({ id: id, stage: 'infer' });
-      var px = await b.processor(image);
-      var res = await b.model({ input: px.pixel_values });
-      var mask = await t.RawImage.fromTensor(res.output[0].mul(255).to('uint8')).resize(m.w, m.h);
-      var ch = mask.channels || 1, alpha = new Uint8Array(m.w * m.h);
-      for (var i = 0; i < alpha.length; i++) alpha[i] = mask.data[i * ch];
-      self.postMessage({ id: id, result: { alpha: alpha.buffer } }, [alpha.buffer]);
-    }
-  } catch (err) {
-    self.postMessage({ id: id, error: String(err && err.message ? err.message : err) });
-  }
-};
-`;
-
-let aiWorker = null, aiSeq = 0, aiJob = null, aiDead = false;
-function killAI() {
-  aiDead = true; // ei session-e ar AI chalabo na (jate bar bar atke na)
-  if (aiWorker) { aiWorker.terminate(); aiWorker = null; }
-  if (aiJob) { const j = aiJob; aiJob = null; clearTimeout(j.timer); j.reject(new Error('stopped')); }
-}
-function aiCall(msg, transfer, report, label) {
-  return new Promise((resolve, reject) => {
-    if (aiDead) { reject(new Error('ai-off')); return; }
-    try {
-      if (!aiWorker) {
-        aiWorker = new Worker(URL.createObjectURL(new Blob([AI_WORKER], { type: 'text/javascript' })), { type: 'module' });
-        aiWorker.onmessage = (e) => {
-          const m = e.data;
-          if (!aiJob || m.id !== aiJob.id) return;
-          const j = aiJob;
-          if (m.error) { aiJob = null; clearTimeout(j.timer); j.reject(new Error(m.error)); }
-          else if (m.result) { aiJob = null; clearTimeout(j.timer); j.resolve(m.result); }
-          else if (m.stage === 'infer') { j.arm(100000); j.report(`${label} হচ্ছে...`); }
-          else if (typeof m.progress === 'number') { j.arm(120000); j.report(`${label}: মডেল ডাউনলোড ${m.progress}% (প্রথমবার শুধু)`); }
-        };
-        aiWorker.onerror = () => killAI();
-      }
-    } catch (e) { aiDead = true; reject(e); return; }
-    const job = { id: ++aiSeq, report, resolve, reject, timer: null };
-    job.arm = (ms) => { clearTimeout(job.timer); job.timer = setTimeout(() => killAI(), ms); };
-    aiJob = job;
-    job.arm(120000);
-    report(`${label}: AI প্রস্তুত হচ্ছে...`);
-    aiWorker.postMessage({ ...msg, id: job.id }, transfer);
-  });
-}
-
-async function aiUpscale(canvas, report) {
-  const w = canvas.width, h = canvas.height;
-  const rgba = canvas.getContext('2d').getImageData(0, 0, w, h).data;
-  const r = await aiCall({ type: 'up', w, h, data: rgba.buffer }, [rgba.buffer], report, 'AI আপস্কেল');
-  const o = document.createElement('canvas');
-  o.width = r.w;
-  o.height = r.h;
-  const id = new ImageData(r.w, r.h), d = new Uint8ClampedArray(r.data);
-  for (let i = 0; i < r.w * r.h; i++) {
-    id.data[i * 4] = d[i * r.ch];
-    id.data[i * 4 + 1] = d[i * r.ch + 1];
-    id.data[i * 4 + 2] = d[i * r.ch + 2];
-    id.data[i * 4 + 3] = 255;
-  }
-  o.getContext('2d').putImageData(id, 0, 0);
-  return o;
-}
-
-async function removeBg(canvas, bgColor, report) {
-  const w = canvas.width, h = canvas.height, ctx = canvas.getContext('2d');
-  const id = ctx.getImageData(0, 0, w, h);
-  const copy = new Uint8ClampedArray(id.data); // worker-e pathanor jonno
-  const r = await aiCall({ type: 'bg', w, h, data: copy.buffer }, [copy.buffer], report, 'ব্যাকগ্রাউন্ড');
-  const alpha = new Uint8Array(r.alpha), d = id.data;
-  const [br, bg, bb] = hexToRgb(bgColor);
-  for (let i = 0; i < w * h; i++) {
-    const a = alpha[i] / 255;
-    d[i * 4] = d[i * 4] * a + br * (1 - a);
-    d[i * 4 + 1] = d[i * 4 + 1] * a + bg * (1 - a);
-    d[i * 4 + 2] = d[i * 4 + 2] * a + bb * (1 - a);
-  }
-  ctx.putImageData(id, 0, 0);
-}
-
-async function processPerson(p, s, report) {
+async function processPerson(p, s) {
   const SW = p.src.width, SH = p.src.height;
   const cw = Math.max(10, Math.round(p.crop.cw * SW)), ch = Math.round(cw * AR);
   const sx = clamp(Math.round(p.crop.cx * SW), 0, Math.max(0, SW - cw)), sy = clamp(Math.round(p.crop.cy * SH), 0, Math.max(0, SH - ch));
   let c = document.createElement('canvas');
   c.width = cw;
   c.height = ch;
-  c.getContext('2d').drawImage(p.src, sx, sy, cw, ch, 0, 0, cw, ch);
+  const cx = c.getContext('2d', { willReadFrequently: true });
+  cx.fillStyle = '#ffffff';
+  cx.fillRect(0, 0, cw, ch);
+  cx.drawImage(p.src, sx, sy, cw, ch, 0, 0, cw, ch);
   const warns = [];
-  if (s.aiUp && cw < PW) {
-    try {
-      c = await aiUpscale(c, report);
-      if (c.width < PW * 0.9) c = await aiUpscale(c, report);
-    } catch (e) { warns.push('AI আপস্কেল চালু হয়নি, সাধারণ আপস্কেল হয়েছে'); }
-  }
-  if (cw < 200) warns.push('ছবিটা খুব ছোট, মান ভালো নাও হতে পারে');
+  if (cw < 200) warns.push('একটি ছবি খুব ছোট, মান ভালো নাও হতে পারে');
   c = resizeHQ(c, PW, PH);
   if (s.enh) enhanceCanvas(c);
-  if (s.bg) {
-    try { await removeBg(c, s.bgColor, report); } catch (e) { warns.push('ব্যাকগ্রাউন্ড সরানো যায়নি'); }
-  }
+  if (looksBlank(c)) warns.push('একটি ছবি ফাঁকা এসেছে, ফ্রেম ঠিক করে আবার চেষ্টা করুন');
   return { canvas: c, warns };
 }
 
@@ -395,9 +296,6 @@ export default function PassportPhotoMaker() {
   const [persons, setPersons] = useState([]);
   const [defCopies, setDefCopies] = useState(4);
   const [enh, setEnh] = useState(true);
-  const [aiUp, setAiUp] = useState(true);
-  const [bg, setBg] = useState(false);
-  const [bgColor, setBgColor] = useState('#ffffff');
   const [border, setBorder] = useState(true);
   const [separate, setSeparate] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -418,15 +316,15 @@ export default function PassportPhotoMaker() {
     e.target.value = '';
     if (!files.length) return;
     setStatus('ছবি পড়া হচ্ছে...');
-    const added = [];
+    const added = [], failed = [];
     for (const f of files) {
       try {
         const src = await loadFile(f);
         added.push({ id: nextId.current++, name: f.name.replace(/\.[^.]+$/, ''), src, crop: await initialCrop(src), copies: clamp(Number(defCopies) || 4, 1, 20) });
-      } catch (err) { /* ei file porha gelo na */ }
+      } catch (err) { failed.push(f.name); }
     }
     setPersons((cur) => [...cur, ...added].slice(0, MAX_PEOPLE));
-    setStatus('');
+    setStatus(failed.length ? `এই ছবি পড়া যায়নি (JPG বা PNG দিন): ${failed.join(', ')}` : '');
   };
 
   const update = (id, patch) => {
@@ -439,7 +337,7 @@ export default function PassportPhotoMaker() {
     setThumbs((t) => { const n = { ...t }; delete n[id]; return n; });
   };
 
-  const settingsKey = `${enh}|${aiUp}|${bg}|${bgColor}`;
+  const settingsKey = `${enh}`;
   async function processAll() {
     const w = [];
     const list = persons;
@@ -447,10 +345,9 @@ export default function PassportPhotoMaker() {
       const p = list[i];
       const key = settingsKey + JSON.stringify(p.crop);
       if (outs.current[p.id] && outs.current[p.id].key === key) continue;
-      const report = (m) => setStatus(`(${i + 1}/${list.length}) ${p.name}: ${m}`);
-      report('প্রসেস হচ্ছে...');
+      setStatus(`(${i + 1}/${list.length}) ${p.name}: প্রসেস হচ্ছে...`);
       await new Promise((r) => setTimeout(r, 20));
-      const r = await processPerson(p, { enh, aiUp, bg, bgColor }, report);
+      const r = await processPerson(p, { enh });
       outs.current[p.id] = { key, canvas: r.canvas };
       r.warns.forEach((m) => { if (!w.includes(m)) w.push(m); });
       setThumbs((t) => ({ ...t, [p.id]: r.canvas.toDataURL('image/jpeg', 0.8) }));
@@ -502,7 +399,7 @@ export default function PassportPhotoMaker() {
       <div className="pp-wrap">
         <Link href="/online-tools" className="pp-back">← সব টুলস</Link>
         <h1>পাসপোর্ট ছবি মেকার</h1>
-        <p className="pp-lead">১.৬ × ২ ইঞ্চি (৪০.৬ × ৫০.৮ মিমি)। সর্বোচ্চ ২০ জনের ছবি দিন, প্রত্যেকের কয়টা কপি লাগবে লিখুন। ছবি নিজে নিজে এনহ্যান্স ও আপস্কেল হয়ে A4 পাতায় (এক পাতায় ২০টি) সাজানো PDF হবে।</p>
+        <p className="pp-lead">১.৬ × ২ ইঞ্চি (৪০.৬ × ৫০.৮ মিমি)। সর্বোচ্চ ২০ জনের ছবি দিন, প্রত্যেকের কয়টা কপি লাগবে লিখুন। ছবি নিজে নিজে এনহ্যান্স ও ৩০০ DPI মাপে বড়-ছোট হয়ে A4 পাতায় (এক পাতায় ২০টি) সাজানো PDF হবে।</p>
 
         <div className="pp-panel">
           <label className="pp-add">
@@ -518,16 +415,6 @@ export default function PassportPhotoMaker() {
 
         <div className="pp-opts">
           <label><input type="checkbox" checked={enh} onChange={(e) => setEnh(e.target.checked)} /> অটো এনহ্যান্স (আলো, রং, শার্প)</label>
-          <label><input type="checkbox" checked={aiUp} onChange={(e) => setAiUp(e.target.checked)} /> AI আপস্কেল (ছোট ছবির জন্য)</label>
-          <label><input type="checkbox" checked={bg} onChange={(e) => setBg(e.target.checked)} /> AI ব্যাকগ্রাউন্ড বদল</label>
-          {bg && (
-            <span className="pp-colors">
-              {['#ffffff', '#2f6bff', '#9fc9ff'].map((c) => (
-                <button key={c} type="button" className={`pp-sw ${bgColor === c ? 'on' : ''}`} style={{ background: c }} onClick={() => setBgColor(c)} aria-label={c} />
-              ))}
-              <input type="color" value={bgColor} onChange={(e) => setBgColor(e.target.value)} />
-            </span>
-          )}
           <label><input type="checkbox" checked={border} onChange={(e) => setBorder(e.target.checked)} /> সাদা বর্ডার ও কাটার লাইন</label>
           <label><input type="checkbox" checked={separate} onChange={(e) => setSeparate(e.target.checked)} /> প্রত্যেকের জন্য নতুন পাতা</label>
         </div>
@@ -571,13 +458,10 @@ export default function PassportPhotoMaker() {
           <button className="pp-btn p" onClick={() => exportAs('pdf')} disabled={!persons.length || busy}>{busy ? 'তৈরি হচ্ছে...' : 'A4 PDF ডাউনলোড'}</button>
           <button className="pp-btn g" onClick={() => exportAs('print')} disabled={!persons.length || busy}>প্রিভিউ / প্রিন্ট</button>
           <button className="pp-btn g" onClick={() => exportAs('jpg')} disabled={!persons.length || busy}>JPG (প্রতি পাতা)</button>
-          {busy && (aiUp || bg) && (
-            <button className="pp-btn g" onClick={() => { killAI(); setStatus('AI বাদ দেওয়া হয়েছে, সাধারণ পদ্ধতিতে চলছে...'); }}>AI বাদ দিন (সরাসরি তৈরি করুন)</button>
-          )}
         </div>
 
         <p className="pp-note">
-          ছবি আপনার ব্রাউজারেই থাকে, কোনো সার্ভারে যায় না। প্রিন্টে &quot;Actual size / 100%&quot; বেছে নিন, নইলে ১.৬×২ ইঞ্চি মাপ বদলে যাবে। AI আপস্কেল ও ব্যাকগ্রাউন্ড বদল প্রথমবার ব্যবহারে কিছু MB-র মডেল নামায়, তাই একটু সময় লাগবে। AI সুবিধা চালু না হলে সাধারণ এনহ্যান্স দিয়েই কাজ হবে। মুখ নতুন করে বানানো হয় না, তাই চেহারা বদলায় না।
+          ছবি আপনার ব্রাউজারেই থাকে, কোনো সার্ভারে যায় না। প্রিন্টে &quot;Actual size / 100%&quot; বেছে নিন, নইলে ১.৬×২ ইঞ্চি মাপ বদলে যাবে। মুখ নতুন করে বানানো হয় না, তাই চেহারা বদলায় না।
         </p>
       </div>
     </div>
